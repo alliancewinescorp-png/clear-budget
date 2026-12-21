@@ -1,0 +1,24 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Emerald Shield -->
+    <path
+        android:fillColor="#112A2E"
+        android:strokeColor="#10B981"
+        android:strokeWidth="3.5"
+        android:strokeLineJoin="round"
+        android:pathData="M54,20 L80,36 L80,66 C80,77 69,85 54,89 C39,85 28,77 28,66 L28,36 Z" />
+    <!-- Ledger Bars -->
+    <path android:fillColor="#34D399" android:pathData="M38,57h7v16h-7z" />
+    <path android:fillColor="#22D3EE" android:pathData="M50.5,48h7v25h-7z" />
+    <path android:fillColor="#10B981" android:pathData="M63,40h7v33h-7z" />
+    <!-- Home Roof Accent -->
+    <path
+        android:strokeColor="#F8FAFC"
+        android:strokeWidth="3.2"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M36,41 L54,29 L72,41" />
+</vector>

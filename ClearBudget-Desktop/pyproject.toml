@@ -1,0 +1,9 @@
+[project]
+name = "clearbudget-desktop"
+version = "1.0.0"
+description = "ClearBudget Desktop — 100% browser-free, zero-network standalone home budgeting, cash flow, subscription tracker & offline receipt OCR"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

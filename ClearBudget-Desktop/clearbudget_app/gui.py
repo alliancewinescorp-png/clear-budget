@@ -1,0 +1,7529 @@
+"""
+ClearBudget Desktop GUI — Pure Native Win32/Tk Interface (NoAnchors / SERA Main Menu Hub).
+
+- Zero cloud servers. Zero cookies. Zero accounts. Zero tracking.
+- SERA-style Main Window: live Overview Balance Snapshot (Checking, Savings, CDs, CC Debt),
+  Upcoming Expenses & Due Dates, Interim Expenses count, and 10 crisp oval Main Menu action buttons.
+- Every action opens its own clean, centered, focused SERA popup window.
+"""
+
+from __future__ import annotations
+
+import base64
+import datetime as dt
+import io
+import json
+import os
+import re
+import sys
+import tkinter as tk
+from pathlib import Path
+from tkinter import colorchooser, filedialog, ttk
+from typing import Any, Callable
+
+from PIL import Image, ImageTk
+
+from . import __version__
+from .engine import (
+    ACCOUNT_TYPES,
+    CURRENCIES,
+    FIXED_FREQUENCIES,
+    FIXED_FREQUENCY_CODE,
+    FIXED_FREQUENCY_LABEL,
+    FIXED_SUBTYPE_OPTIONS,
+    apply_category_fixed_payment,
+    authenticate_user_profile,
+    build_subscriptions_ics,
+    compute_account_balances,
+    compute_budget_pnl_sheet,
+    compute_cash_flow_summary,
+    compute_category_budgets,
+    compute_credit_card_summary,
+    compute_fixed_costs_summary,
+    compute_fixed_income_summary,
+    count_unsynced_changes,
+    create_empty_data,
+    create_sample_household_data,
+    create_sync_pack,
+    create_user_profile,
+    decrypt_sync_pack,
+    delete_user_profile,
+    detect_installed_browsers,
+    encrypt_sync_pack,
+    export_budget_pnl_csv,
+    export_transactions_csv,
+    format_account_label,
+    format_card_label,
+    format_money,
+    generate_id,
+    get_budget_row_transactions,
+    get_default_vault_dir,
+    get_profile_vault_path,
+    get_statement_folders,
+    get_upcoming_expenses,
+    get_upcoming_fixed_incomes,
+    launch_url_in_preferred_browser,
+    load_profiles,
+    load_vault,
+    match_category_by_rules,
+    materialize_recurring_expenses,
+    merge_sync_pack,
+    next_recurring_expense_date,
+    normalize_bank_url,
+    now_ms,
+    parse_bank_statement_file,
+    round_money,
+    save_vault,
+    scan_receipt_offline,
+    today_iso,
+)
+from .lan_sync import HomeLanSyncServer
+from .theme import (
+    DISPLAY_PRESETS,
+    FONT_FAMILIES,
+    FONT_WEIGHT_MODES,
+    OvalButton,
+    RoundedCard,
+    RoundedDropdown,
+    RoundedEntry,
+    apply_windows_dwm_chrome,
+    center_window_on_parent,
+    configure_ttk_styles,
+    control_border_for,
+    default_display_prefs,
+    get_windows_work_area,
+    make_font,
+    normalize_display_prefs,
+    sera_float_box,
+    sera_input_box,
+    sera_message_box,
+    snap_external_foreground_window,
+)
+
+BG = "#000000"
+SURFACE = "#14181c"
+SURFACE2 = "#1c2023"
+BORDER = "#80ffff"
+CTRL_BORDER = "#467e7f"
+FG = "#e0e3e5"
+MUTED = "#aaacae"
+ACCENT = "#0ba87c"
+WARN = "#ffe020"
+DANGER = "#ca0e04"
+
+OUTBOUND_NETWORK_MODULES = (
+    "urllib",
+    "requests",
+    "webbrowser",
+    "ftplib",
+    "httpx",
+    "aiohttp",
+)
+
+
+class ClearBudgetDesktopApp:
+    def __init__(self, root: tk.Tk) -> None:
+        self.root = root
+        self.root.title(
+            f"ClearBudget Desktop v{__version__} — 100% Local · Zero Cloud · Zero Cookies"
+        )
+        self.root.geometry("460x625")
+        self.root.minsize(430, 590)
+        self.root.configure(bg=BG)
+
+        self.vault_dir = get_default_vault_dir()
+        self.active_profile: dict[str, Any] | None = None
+        self.prefs = default_display_prefs()
+        self._sync_theme_globals()
+        self._configure_styles()
+        apply_windows_dwm_chrome(self.root, self.prefs)
+
+        profiles = load_profiles(self.vault_dir)
+        if profiles:
+            self.root.withdraw()
+            chosen = self._show_login_dialog(allow_cancel=True)
+            if chosen is None:
+                self.root.destroy()
+                return
+            self.active_profile = chosen
+            self.root.deiconify()
+
+        self.vault_path = get_profile_vault_path(self.vault_dir, self.active_profile)
+        self.data = load_vault(self.vault_path)
+        self.statement_folders = get_statement_folders(self.vault_dir, self.data.get("settings"))
+        self.prefs = normalize_display_prefs(self.data.get("settings", {}).get("display"))
+        self._sync_theme_globals()
+
+        self.month_var = tk.StringVar(value=today_iso()[:7])
+        self.status_var = tk.StringVar(
+            value=f"Local vault: {self.vault_path.name} · 0 cookies · 0 cloud calls"
+        )
+        self._photo_refs: list[ImageTk.PhotoImage] = []
+        self._open_refreshers: list[tuple[tk.Toplevel, Callable[[], None]]] = []
+        self._singleton_windows: dict[str, tk.Toplevel] = {}
+        self._pre_split_geometry: dict[int, str] = {}
+
+        # Persistent sort & filter states across window openings
+        self._tx_sort: tuple[str, bool] = ("date", True)
+        self._bank_sort: tuple[str, bool] = ("date", True)
+        self._card_sort: tuple[str, bool] = ("date", True)
+        self._last_filtered_txs: list[dict[str, Any]] = []
+
+        self.lan_sync = HomeLanSyncServer(
+            get_data=lambda: self.data,
+            apply_merged_data=self._on_lan_sync_update,
+        )
+
+        self._configure_styles()
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.root.report_callback_exception = self._handle_tk_exception  # type: ignore[method-assign]
+        self._build_ui_shell()
+        self.refresh_all()
+
+        if self.data["settings"].get("autoStartHomeSync", False):
+            try:
+                self.lan_sync.start()
+                self._refresh_sync_badge()
+            except Exception:
+                pass
+
+    # ------------------------------------------------------------------
+    # Lifecycle, SERA Helpers & Dialog Builders
+    # ------------------------------------------------------------------
+    def _on_close(self) -> None:
+        try:
+            self.lan_sync.stop()
+        except Exception:
+            pass
+        try:
+            save_vault(self.data, self.vault_path)
+        except Exception:
+            pass
+        try:
+            self.root.quit()
+        except Exception:
+            pass
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
+
+    def _on_lan_sync_update(self, merged: dict[str, Any], message: str) -> None:
+        def _apply() -> None:
+            self.data = merged
+            save_vault(self.data, self.vault_path)
+            self.status_var.set(message)
+            self.refresh_all()
+
+        try:
+            self.root.after(0, _apply)
+        except Exception:
+            pass
+
+    def _sync_theme_globals(self) -> None:
+        global BG, SURFACE, SURFACE2, BORDER, CTRL_BORDER, FG, MUTED, ACCENT, WARN, DANGER
+        p = self.prefs
+        BG = p["windowBg"]
+        SURFACE = p["surfaceBg"]
+        SURFACE2 = p["surface2Bg"]
+        BORDER = p["windowBorder"]
+        CTRL_BORDER = control_border_for(p)
+        FG = p["textColor"]
+        MUTED = p["mutedColor"]
+        ACCENT = p["primaryBtnFill"]
+        WARN = p["warnColor"]
+        DANGER = p["dangerBtnFill"]
+        self.root.configure(bg=BG)
+
+    def _configure_styles(self) -> None:
+        configure_ttk_styles(self.root, self.prefs)
+
+    def _font(self, delta: int = 0, bold: bool = False) -> tuple[str, int, str] | tuple[str, int]:
+        return make_font(self.prefs, delta, bold=bold)
+
+    def _handle_tk_exception(self, exc: type[BaseException], val: BaseException, tb: Any) -> None:
+        self._error("Unexpected Error", f"{exc.__name__}: {val}")
+
+    def _info(self, title: str, msg: str, parent: tk.Misc | None = None) -> None:
+        sera_message_box(parent or self.root, self.prefs, title, msg, kind="info", buttons="ok")
+
+    def _error(self, title: str, msg: str, parent: tk.Misc | None = None) -> None:
+        sera_message_box(parent or self.root, self.prefs, title, msg, kind="error", buttons="ok")
+
+    def _ask_yesno(
+        self, title: str, msg: str, warning: bool = False, parent: tk.Misc | None = None
+    ) -> bool:
+        return sera_message_box(
+            parent or self.root,
+            self.prefs,
+            title,
+            msg,
+            kind="warning" if warning else "question",
+            buttons="yesno",
+        )
+
+    def _ask_string(
+        self, title: str, prompt: str, initial: str = "", show: str = "", parent: tk.Misc | None = None
+    ) -> str | None:
+        return sera_input_box(parent or self.root, self.prefs, title, prompt, initial=initial, show=show)
+
+    def _ask_float(
+        self, title: str, prompt: str, initial: float = 0.0, min_val: float = 0.0, parent: tk.Misc | None = None
+    ) -> float | None:
+        return sera_float_box(parent or self.root, self.prefs, title, prompt, initial=initial, min_value=min_val)
+
+    def _btn(
+        self,
+        parent: tk.Misc,
+        text: str,
+        command: Any,
+        primary: bool = False,
+        danger: bool = False,
+        small: bool = False,
+        proof: bool = False,
+        role: str | None = None,
+        min_width: int | None = None,
+    ) -> OvalButton:
+        resolved = role or (
+            "proof" if proof else ("primary" if primary else ("danger" if danger else "standard"))
+        )
+        return OvalButton(
+            parent,
+            text=text,
+            command=command,
+            prefs=self.prefs,
+            role=resolved,
+            small=small,
+            min_width=min_width,
+        )
+
+    def _entry(
+        self,
+        parent: tk.Misc,
+        var: tk.StringVar,
+        width: int = 18,
+        show: str = "",
+        bold: bool = False,
+    ) -> RoundedEntry:
+        return RoundedEntry(parent, self.prefs, textvariable=var, width=width, show=show, bold=bold)
+
+    def _dropdown(
+        self,
+        parent: tk.Misc,
+        var: tk.StringVar,
+        values: list[str] | tuple[str, ...] = (),
+        width: int = 18,
+        on_select: Any = None,
+    ) -> RoundedDropdown:
+        return RoundedDropdown(
+            parent, self.prefs, textvariable=var, values=values, width=width, on_select=on_select
+        )
+
+    def _card(
+        self,
+        parent: tk.Misc,
+        bg: str | None = None,
+        border_color: str | None = None,
+        parent_bg: str | None = None,
+        radius: int | None = None,
+    ) -> RoundedCard:
+        return RoundedCard(
+            parent,
+            self.prefs,
+            bg=bg or SURFACE,
+            border_color=border_color or CTRL_BORDER,
+            radius=radius,
+            parent_bg=parent_bg,
+        )
+
+    def _sym(self) -> str:
+        return str(self.data["settings"].get("currencySymbol", "$"))
+
+    def persist(self, status_msg: str | None = None) -> None:
+        save_vault(self.data, self.vault_path)
+        if status_msg:
+            self.status_var.set(status_msg)
+        self.refresh_all()
+
+    def _create_themed_dialog(
+        self,
+        title: str,
+        width: int,
+        height: int,
+        resizable: bool = False,
+        modal: bool = True,
+        parent: tk.Misc | None = None,
+        singleton_key: str | None = None,
+    ) -> tuple[tk.Toplevel, tk.Frame]:
+        if singleton_key and singleton_key in self._singleton_windows:
+            existing_win = self._singleton_windows[singleton_key]
+            try:
+                if existing_win.winfo_exists():
+                    existing_win.deiconify()
+                    existing_win.lift()
+                    existing_win.focus_force()
+                    return existing_win, getattr(existing_win, "_sera_body")
+            except Exception:
+                pass
+            self._singleton_windows.pop(singleton_key, None)
+
+        anchor = parent or self.root
+        win = tk.Toplevel(self.root)
+        win.title(title)
+        win.configure(bg=BG)
+        win.resizable(resizable, resizable)
+        win.transient(anchor if isinstance(anchor, (tk.Tk, tk.Toplevel)) else self.root)
+        if modal:
+            win.grab_set()
+        center_window_on_parent(win, self.root, width, height)
+        apply_windows_dwm_chrome(win, self.prefs)
+
+        outer_card = RoundedCard(
+            win,
+            self.prefs,
+            bg=SURFACE,
+            border_color=BORDER,
+            parent_bg=BG,
+        )
+        outer_card.pack(fill="both", expand=True, padx=6, pady=6)
+        setattr(win, "_sera_body", outer_card.body)
+        if singleton_key:
+            self._singleton_windows[singleton_key] = win
+        win.lift()
+        win.focus_force()
+        return win, outer_card.body
+
+    def _register_window_refresher(self, win: tk.Toplevel, fn: Callable[[], None]) -> None:
+        self._open_refreshers = [(w, f) for (w, f) in self._open_refreshers if w != win]
+        self._open_refreshers.append((win, fn))
+
+    def _apply_display_prefs(self, new_prefs: dict[str, Any]) -> None:
+        self.prefs = normalize_display_prefs(new_prefs)
+        self.data["settings"]["display"] = dict(self.prefs)
+        self.data["settings"]["updatedAt"] = now_ms()
+        self._sync_theme_globals()
+        self._configure_styles()
+        # Close any open view popups so they re-open with fresh theme colors
+        for w, _ in list(self._open_refreshers):
+            try:
+                if w.winfo_exists():
+                    w.destroy()
+            except Exception:
+                pass
+        self._open_refreshers.clear()
+        self._singleton_windows.clear()
+        self._build_ui_shell()
+        self.persist(f"Applied Display Theme: {self.prefs['presetName']} ({self.prefs['fontFamily']} {self.prefs['baseFontSize']}pt).")
+
+    # ------------------------------------------------------------------
+    # Private Household Users Login & Management
+    # ------------------------------------------------------------------
+    def _show_login_dialog(self, allow_cancel: bool = True) -> dict[str, Any] | None:
+        profiles = load_profiles(self.vault_dir)
+        if not profiles:
+            return None
+
+        win = tk.Toplevel(self.root)
+        win.title("ClearBudget — Private User Sign In")
+        win.configure(bg=BG)
+        win.resizable(False, False)
+        center_window_on_parent(win, self.root, 440, 310)
+        apply_windows_dwm_chrome(win, self.prefs)
+
+        outer = RoundedCard(win, self.prefs, bg=SURFACE, border_color=BORDER, parent_bg=BG)
+        outer.pack(fill="both", expand=True, padx=8, pady=8)
+        body = tk.Frame(outer.body, bg=SURFACE)
+        body.pack(fill="both", expand=True, padx=14, pady=10)
+
+        tk.Label(
+            body, text="Private Household Sign In", bg=SURFACE, fg=FG, font=self._font(3, bold=True)
+        ).pack(anchor="w")
+        tk.Label(
+            body,
+            text="Each user has a separate local budget file protected by Username + Password.",
+            bg=SURFACE,
+            fg=MUTED,
+            wraplength=380,
+            justify="left",
+            font=self._font(-1),
+        ).pack(anchor="w", pady=(2, 12))
+
+        names = [p["username"] for p in profiles]
+        user_v = tk.StringVar(value=names[0])
+        pass_v = tk.StringVar()
+        err_v = tk.StringVar()
+
+        tk.Label(body, text="Username:", bg=SURFACE, fg=MUTED, font=self._font(-1)).pack(anchor="w")
+        self._dropdown(body, user_v, names, width=28).pack(fill="x", pady=(2, 8))
+
+        tk.Label(body, text="Password:", bg=SURFACE, fg=MUTED, font=self._font(-1)).pack(anchor="w")
+        e_pw = self._entry(body, pass_v, width=28, show="*")
+        e_pw.pack(fill="x", pady=(2, 6))
+
+        tk.Label(body, textvariable=err_v, bg=SURFACE, fg=DANGER, font=self._font(-1)).pack(anchor="w", pady=(0, 8))
+
+        chosen: dict[str, Any] = {"profile": None}
+
+        def do_login(_e: Any = None) -> None:
+            prof = authenticate_user_profile(self.vault_dir, user_v.get(), pass_v.get())
+            if prof is None:
+                err_v.set("Incorrect password. Please try again.")
+                return
+            chosen["profile"] = prof
+            win.destroy()
+
+        def do_cancel() -> None:
+            chosen["profile"] = None
+            win.destroy()
+
+        btns = tk.Frame(body, bg=SURFACE)
+        btns.pack(fill="x", side="bottom")
+        if allow_cancel:
+            self._btn(btns, "Exit", do_cancel, small=True).pack(side="left")
+        self._btn(btns, "Unlock My Budget", do_login, primary=True, small=True).pack(side="right")
+
+        e_pw.bind_entry("<Return>", do_login)
+        win.protocol("WM_DELETE_WINDOW", do_cancel)
+        win.grab_set()
+        e_pw.focus_set()
+        self.root.wait_window(win)
+        return chosen["profile"]
+
+    def switch_user_account(self) -> None:
+        profiles = load_profiles(self.vault_dir)
+        if not profiles:
+            self._info(
+                "Single-User Mode",
+                "No private user accounts have been added yet.\n\n"
+                "Open 'SYNC DEVICES' → Private Household Users → '+ Add Private User' to set up separate password-protected budgets.",
+            )
+            return
+        save_vault(self.data, self.vault_path)
+        chosen = self._show_login_dialog(allow_cancel=True)
+        if chosen is None:
+            return
+        self.active_profile = chosen
+        self.vault_path = get_profile_vault_path(self.vault_dir, self.active_profile)
+        self.data = load_vault(self.vault_path)
+        self.prefs = normalize_display_prefs(self.data.get("settings", {}).get("display"))
+        self._sync_theme_globals()
+        self._configure_styles()
+        self._build_ui_shell()
+        self.refresh_all()
+        self.status_var.set(f"Signed in as private user '{chosen['username']}'.")
+
+    def open_add_user_dialog(self, parent: tk.Misc | None = None, on_done: Callable[[], None] | None = None) -> None:
+        existing = load_profiles(self.vault_dir)
+        win, outer = self._create_themed_dialog("Add Private Household User", 460, 340, parent=parent)
+        body = tk.Frame(outer, bg=SURFACE)
+        body.pack(fill="both", expand=True, padx=16, pady=12)
+
+        tk.Label(
+            body, text="Create a Private Budget Account", bg=SURFACE, fg=FG, font=self._font(2, bold=True)
+        ).pack(anchor="w")
+        tk.Label(
+            body,
+            text="Each person gets a completely separate local file protected by their Username + Password.",
+            bg=SURFACE,
+            fg=MUTED,
+            wraplength=400,
+            justify="left",
+            font=self._font(-1),
+        ).pack(anchor="w", pady=(2, 10))
+
+        u_v = tk.StringVar()
+        p1_v = tk.StringVar()
+        p2_v = tk.StringVar()
+        adopt_v = tk.BooleanVar(value=len(existing) == 0)
+
+        tk.Label(body, text="Username:", bg=SURFACE, fg=MUTED, font=self._font(-1)).pack(anchor="w")
+        e_u = self._entry(body, u_v, width=30)
+        e_u.pack(fill="x", pady=(2, 6))
+
+        tk.Label(body, text="Password (4+ characters):", bg=SURFACE, fg=MUTED, font=self._font(-1)).pack(anchor="w")
+        self._entry(body, p1_v, width=30, show="*").pack(fill="x", pady=(2, 6))
+
+        tk.Label(body, text="Confirm Password:", bg=SURFACE, fg=MUTED, font=self._font(-1)).pack(anchor="w")
+        e_p2 = self._entry(body, p2_v, width=30, show="*")
+        e_p2.pack(fill="x", pady=(2, 8))
+
+        if len(existing) == 0:
+            tk.Checkbutton(
+                body,
+                text="Move my current budget data into this private account",
+                variable=adopt_v,
+                bg=SURFACE,
+                fg=FG,
+                selectcolor=BG,
+                activebackground=SURFACE,
+                activeforeground=FG,
+                font=self._font(-1),
+            ).pack(anchor="w", pady=(0, 8))
+
+        def do_create(_e: Any = None) -> None:
+            if p1_v.get() != p2_v.get():
+                self._error("Password Mismatch", "Passwords do not match.", parent=win)
+                return
+            try:
+                save_vault(self.data, self.vault_path)
+                prof = create_user_profile(
+                    self.vault_dir, u_v.get(), p1_v.get(), adopt_existing_vault=bool(adopt_v.get())
+                )
+            except ValueError as exc:
+                self._error("Cannot Add User", str(exc), parent=win)
+                return
+            win.destroy()
+            if self.active_profile is None:
+                self.active_profile = prof
+                self.vault_path = get_profile_vault_path(self.vault_dir, prof)
+                self.data = load_vault(self.vault_path)
+                self._build_ui_shell()
+            self.refresh_all()
+            if callable(on_done):
+                on_done()
+            self._info(
+                "Private User Created",
+                f"Created private account '{prof['username']}'.\nClearBudget will ask for Username + Password next time it opens.",
+                parent=parent,
+            )
+
+        btns = tk.Frame(body, bg=SURFACE)
+        btns.pack(fill="x", side="bottom")
+        self._btn(btns, "Cancel", win.destroy, small=True).pack(side="left")
+        self._btn(btns, "Create Private User", do_create, primary=True, small=True).pack(side="right")
+        e_p2.bind_entry("<Return>", do_create)
+        e_u.focus_set()
+
+    # ------------------------------------------------------------------
+    # Main SERA Window Shell (Overview Balance Snapshot + Main Menu + Upcoming)
+    # ------------------------------------------------------------------
+    def _build_ui_shell(self) -> None:
+        for child in self.root.winfo_children():
+            child.destroy()
+
+        self.shell_card = RoundedCard(
+            self.root,
+            self.prefs,
+            bg=BG,
+            border_color=BORDER,
+            radius=min(24, int(self.prefs.get("cardCornerRadius", 14)) + 4),
+            parent_bg=BG,
+        )
+        self.shell_card.pack(fill="both", expand=True, padx=6, pady=6)
+        self.shell = self.shell_card.body
+
+        self._build_header()
+        self._build_main_hub()
+        apply_windows_dwm_chrome(self.root, self.prefs)
+
+    def _build_header(self) -> None:
+        """Minimal SERA top bar + centered Welcome title & thin divider (pure BG, no nested boxes)."""
+        top_bar = tk.Frame(self.shell, bg=BG)
+        top_bar.pack(fill="x", padx=16, pady=(6, 4))
+
+        tk.Label(
+            top_bar,
+            text="C L E A R B U D G E T",
+            bg=BG,
+            fg=FG,
+            font=self._font(0, bold=True),
+        ).pack(side="left")
+
+        right = tk.Frame(top_bar, bg=BG)
+        right.pack(side="right")
+
+        self.trip_badge = tk.Label(
+            right, text="", bg=BG, fg=BORDER, font=self._font(-2, True)
+        )
+        self.sync_badge = tk.Label(
+            right, text="● Local", bg=BG, fg=ACCENT, font=self._font(-2, True)
+        )
+        self.sync_badge.pack(side="left", padx=(0, 8))
+
+        user_lbl = (
+            self.active_profile["username"] if self.active_profile else "Users"
+        )
+        u_lbl = tk.Label(
+            right, text=user_lbl, bg=BG, fg=MUTED, font=self._font(-1, bold=True), cursor="hand2"
+        )
+        u_lbl.pack(side="left", padx=(0, 10))
+        u_lbl.bind("<Button-1>", lambda _e: self.switch_user_account())
+
+        help_lbl = tk.Label(
+            right, text="? Privacy", bg=BG, fg=MUTED, font=self._font(-1, bold=True), cursor="hand2"
+        )
+        help_lbl.pack(side="left")
+        help_lbl.bind("<Button-1>", lambda _e: self.show_zero_network_proof())
+
+        # Centered SERA Welcome Heading & Subtitle
+        tk.Label(
+            self.shell,
+            text="Welcome to ClearBudget",
+            bg=BG,
+            fg=FG,
+            font=self._font(10, bold=True),
+        ).pack(anchor="center", pady=(8, 2))
+
+        tk.Label(
+            self.shell,
+            text="BUDGET  ·  TRACK  ·  SYNC",
+            bg=BG,
+            fg=MUTED,
+            font=self._font(-1),
+        ).pack(anchor="center", pady=(0, 10))
+
+        # Thin SERA horizontal divider line
+        tk.Frame(self.shell, bg=CTRL_BORDER, height=1).pack(fill="x", padx=28, pady=(0, 12))
+
+    def _build_main_hub(self) -> None:
+        """Exact SERA MainMenu.jpg style: single clean vertical column of capsule pill buttons."""
+        stack = tk.Frame(self.shell, bg=BG)
+        stack.pack(fill="both", expand=True, padx=36, pady=(0, 10))
+
+        # Build pill buttons on pure BG matching SERA's exact black-pill + subtle-border aesthetic
+        pill_prefs = dict(self.prefs)
+        pill_prefs["standardBtnFill"] = BG
+        pill_prefs["buttonBorderColor"] = "#5c6670" if BG == "#000000" else self.prefs["buttonBorderColor"]
+        pill_prefs["buttonCornerRadius"] = 20
+
+        menu_specs: list[tuple[str, Any, str]] = [
+            ("OVERVIEW / BALANCES", self.open_overview_window, "standard"),
+            ("BUDGET SHEET", self.open_budget_sheet_window, "standard"),
+            ("EXPENSES / INCOME", self.open_expenses_income_menu, "standard"),
+            ("LOG TRANSFERS", self.open_log_transfer_dialog, "standard"),
+            ("VIEW ALL EXPENSES (CASH/CC/DEBIT/BROK)", self.open_all_expenses_window, "standard"),
+            ("VIEW ALL DEBIT / BANKING TRANSACTIONS", self.open_banking_window, "standard"),
+            ("VIEW CC TRANSACTIONS", self.open_credit_cards_window, "standard"),
+            ("SETTINGS", self.open_settings_menu, "standard"),
+        ]
+        for text, cmd, role in menu_specs:
+            OvalButton(
+                stack,
+                text=text,
+                command=cmd,
+                prefs=pill_prefs,
+                role=role,
+                small=False,
+                parent_bg=BG,
+                min_width=320,
+            ).pack(fill="x", pady=4)
+
+        # Bottom EXIT pill button matching SERA's subtle charcoal EXIT capsule
+        exit_prefs = dict(pill_prefs)
+        exit_prefs["standardBtnFill"] = SURFACE
+        exit_prefs["buttonBorderColor"] = SURFACE2
+        OvalButton(
+            stack,
+            text="EXIT",
+            command=self._on_close,
+            prefs=exit_prefs,
+            role="standard",
+            small=False,
+            parent_bg=BG,
+            min_width=320,
+        ).pack(fill="x", pady=(10, 4))
+
+    def _open_choice_hub(
+        self,
+        title: str,
+        subtitle: str,
+        choices: list[tuple[str, Callable[[tk.Toplevel], None]]],
+        singleton_key: str,
+        parent: tk.Misc | None = None,
+    ) -> tk.Toplevel:
+        win, outer = self._create_themed_dialog(
+            title, 420, 175 + len(choices) * 52, resizable=False, modal=False, singleton_key=singleton_key, parent=parent
+        )
+        if getattr(win, "_built", False):
+            return win
+        setattr(win, "_built", True)
+
+        body = tk.Frame(outer, bg=BG)
+        body.pack(fill="both", expand=True, padx=26, pady=16)
+
+        tk.Label(body, text=title, bg=BG, fg=FG, font=self._font(4, bold=True)).pack(anchor="center", pady=(2, 2))
+        tk.Label(body, text=subtitle, bg=BG, fg=MUTED, font=self._font(-1)).pack(anchor="center", pady=(0, 10))
+        tk.Frame(body, bg=CTRL_BORDER, height=1).pack(fill="x", pady=(0, 12))
+
+        pill_prefs = dict(self.prefs)
+        pill_prefs["standardBtnFill"] = BG
+        pill_prefs["buttonBorderColor"] = "#5c6670" if BG == "#000000" else self.prefs["buttonBorderColor"]
+        pill_prefs["buttonCornerRadius"] = 20
+
+        for lbl, action in choices:
+            OvalButton(
+                body,
+                text=lbl,
+                command=lambda fn=action: fn(win),
+                prefs=pill_prefs,
+                role="standard",
+                small=False,
+                parent_bg=BG,
+                min_width=290,
+            ).pack(fill="x", pady=5)
+
+        exit_prefs = dict(pill_prefs)
+        exit_prefs["standardBtnFill"] = SURFACE
+        exit_prefs["buttonBorderColor"] = SURFACE2
+        OvalButton(
+            body,
+            text="CLOSE",
+            command=win.destroy,
+            prefs=exit_prefs,
+            role="standard",
+            small=True,
+            parent_bg=BG,
+            min_width=140,
+        ).pack(pady=(12, 0))
+        return win
+
+    def open_expenses_income_menu(self) -> None:
+        def _go_exp(w: tk.Toplevel) -> None:
+            w.destroy()
+            self.open_enter_expense_dialog()
+
+        def _go_inc(w: tk.Toplevel) -> None:
+            w.destroy()
+            self.open_add_income_dialog()
+
+        self._open_choice_hub(
+            "EXPENSES / INCOME",
+            "Choose an entry window below",
+            [
+                ("EXPENSES", _go_exp),
+                ("INCOME", _go_inc),
+            ],
+            singleton_key="menu_exp_inc",
+        )
+
+    def open_settings_menu(self) -> None:
+        def _go_accts(w: tk.Toplevel) -> None:
+            w.destroy()
+            self.open_accounts_hub_window()
+
+        def _go_dev(w: tk.Toplevel) -> None:
+            w.destroy()
+            self.open_devices_menu()
+
+        def _go_pers(w: tk.Toplevel) -> None:
+            w.destroy()
+            self.open_personalize_window()
+
+        self._open_choice_hub(
+            "SETTINGS",
+            "Manage accounts, devices & display preferences",
+            [
+                ("ACCOUNTS & CARDS", _go_accts),
+                ("DEVICES", _go_dev),
+                ("PERSONALIZE DISPLAY", _go_pers),
+            ],
+            singleton_key="menu_settings",
+        )
+
+    def open_devices_menu(self) -> None:
+        def _go_add_del(w: tk.Toplevel) -> None:
+            w.destroy()
+            self.open_devices_window()
+
+        def _go_sync(w: tk.Toplevel) -> None:
+            w.destroy()
+            self.open_sync_window()
+
+        self._open_choice_hub(
+            "DEVICES",
+            "Pair, manage & sync your home devices",
+            [
+                ("ADD / DELETE DEVICE", _go_add_del),
+                ("SYNC DEVICES", _go_sync),
+            ],
+            singleton_key="menu_devices",
+        )
+
+    def open_accounts_hub_window(self) -> None:
+        """One-stop Accounts & Cards setup hub for Checking, Savings, Debit, Brokerage, CD, IRA, 401K & Credit Cards."""
+        win, outer = self._create_themed_dialog(
+            "Accounts & Cards — All Banks, Brokerage, Retirement & Credit Cards",
+            1060,
+            600,
+            resizable=True,
+            modal=False,
+            singleton_key="accounts_hub",
+        )
+        if getattr(win, "_built", False):
+            self.refresh_all()
+            return
+        setattr(win, "_built", True)
+
+        body = tk.Frame(outer, bg=SURFACE)
+        body.pack(fill="both", expand=True, padx=12, pady=10)
+
+        hdr = tk.Frame(body, bg=SURFACE)
+        hdr.pack(fill="x", pady=(0, 8))
+        tk.Label(
+            hdr,
+            text="All Accounts & Cards Setup",
+            bg=SURFACE,
+            fg=BORDER,
+            font=self._font(1, bold=True),
+        ).pack(side="left")
+        self._btn(
+            hdr, "+ Add Credit Card", lambda: self.open_credit_card_dialog(parent=win), primary=True, small=True
+        ).pack(side="right")
+        self._btn(
+            hdr,
+            "+ Add Cash / Bank / Debit / Brokerage / IRA",
+            lambda: self.open_bank_dialog(parent=win),
+            primary=True,
+            small=True,
+        ).pack(side="right", padx=(0, 8))
+
+        cols = ("type", "name", "starting", "estimated", "meta", "contact")
+        box = tk.Frame(body, bg=SURFACE)
+        box.pack(fill="both", expand=True, pady=(0, 8))
+        tree = ttk.Treeview(box, columns=cols, show="headings", selectmode="browse")
+        self.accounts_hub_tree = tree
+        for cid, lbl, w in [
+            ("type", "Account Type", 115),
+            ("name", "Institution / Account (XXXX)", 230),
+            ("starting", "Starting / Carryover", 135),
+            ("estimated", "Est. Balance / Debt", 140),
+            ("meta", "As-Of / Cycle / Limit", 190),
+            ("contact", "Website / Phone", 190),
+        ]:
+            tree.heading(cid, text=lbl)
+            tree.column(cid, width=w, anchor="e" if cid in ("starting", "estimated") else "w")
+        vsb = ttk.Scrollbar(box, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=vsb.set)
+        tree.pack(side="left", fill="both", expand=True)
+        vsb.pack(side="right", fill="y")
+
+        summary_lbl = tk.Label(body, text="", bg=SURFACE2, fg=FG, font=self._font(-1, bold=True), anchor="w", padx=10, pady=6)
+        summary_lbl.pack(fill="x", pady=(0, 8))
+
+        def refresh_hub() -> None:
+            tree.delete(*tree.get_children())
+            sym = self._sym()
+            acct_bal = compute_account_balances(self.data)
+            cc_sum = compute_credit_card_summary(self.data)
+
+            for r in acct_bal["rows"]:
+                b = r["account"]
+                as_of = f"As of {b['anchorDate']}" if b.get("anchorDate") else "All dates"
+                contact = " · ".join([x for x in (b.get("website", ""), b.get("phone", "")) if x]) or "—"
+                tree.insert(
+                    "",
+                    "end",
+                    iid=f"bank::{b['id']}",
+                    values=(
+                        r["accountType"],
+                        r["label"],
+                        format_money(r["anchorBalance"], sym),
+                        format_money(r["estimatedBalance"], sym),
+                        as_of,
+                        contact,
+                    ),
+                )
+
+            for r in cc_sum["rows"]:
+                c = r["card"]
+                lim_txt = f"Lim {format_money(r['creditLimit'], sym)} · " if r["creditLimit"] > 0 else ""
+                meta = f"{lim_txt}Closes {r['cycleEnd']}"
+                contact = " · ".join([x for x in (c.get("website", ""), c.get("phone", "")) if x]) or "—"
+                tree.insert(
+                    "",
+                    "end",
+                    iid=f"card::{c['id']}",
+                    values=(
+                        "Credit Card",
+                        r["label"],
+                        format_money(r["carryoverBalance"], sym),
+                        f"-{format_money(r['currentBalance'], sym)}" if r["currentBalance"] > 0 else format_money(0.0, sym),
+                        meta,
+                        contact,
+                    ),
+                )
+
+            cash_hand = acct_bal.get("cashInHandTotal", 0.0)
+            bank_tot = acct_bal.get("cashInBankTotal", 0.0)
+            brok_tot = acct_bal.get("cashInBrokerageTotal", 0.0)
+            ira_tot = acct_bal.get("cashInIraTotal", 0.0)
+            summary_lbl.config(
+                text=(
+                    f"Cash in Hand: {format_money(cash_hand, sym)}   ·   "
+                    f"Cash in Bank: {format_money(bank_tot, sym)}   ·   "
+                    f"Cash in Brokerage: {format_money(brok_tot, sym)}   ·   "
+                    f"Cash in IRA: {format_money(ira_tot, sym)}   ·   "
+                    f"CC Debt: {format_money(cc_sum['totalDebt'], sym)}"
+                )
+            )
+
+        def edit_selected() -> None:
+            sel = tree.selection()
+            if not sel:
+                self._info("Select an Account", "Click an account or credit card row first.", parent=win)
+                return
+            iid = sel[0]
+            if iid.startswith("bank::"):
+                bid = iid.split("::", 1)[1]
+                bk = next((b for b in self.data.get("banks", []) if b["id"] == bid), None)
+                if bk:
+                    self.open_bank_dialog(existing=bk, parent=win)
+            elif iid.startswith("card::"):
+                cid = iid.split("::", 1)[1]
+                cc = next((c for c in self.data.get("creditCards", []) if c["id"] == cid), None)
+                if cc:
+                    self.open_credit_card_dialog(existing=cc, parent=win)
+
+        def delete_selected() -> None:
+            sel = tree.selection()
+            if not sel:
+                self._info("Select an Account", "Click an account or credit card row first.", parent=win)
+                return
+            iid = sel[0]
+            now = now_ms()
+            if iid.startswith("bank::"):
+                bid = iid.split("::", 1)[1]
+                bk = next((b for b in self.data.get("banks", []) if b["id"] == bid), None)
+                if bk and self._ask_yesno("Delete Account", f"Remove '{format_account_label(bk)}'?", warning=True, parent=win):
+                    bk["deletedAt"] = now
+                    bk["updatedAt"] = now
+                    self.persist(f"Removed account '{format_account_label(bk)}'.")
+            elif iid.startswith("card::"):
+                cid = iid.split("::", 1)[1]
+                cc = next((c for c in self.data.get("creditCards", []) if c["id"] == cid), None)
+                if cc and self._ask_yesno("Delete Credit Card", f"Remove '{format_card_label(cc)}'?", warning=True, parent=win):
+                    cc["deletedAt"] = now
+                    cc["updatedAt"] = now
+                    self.persist(f"Removed credit card '{format_card_label(cc)}'.")
+
+        tree.bind("<Double-1>", lambda _e: edit_selected())
+        foot = tk.Frame(body, bg=SURFACE)
+        foot.pack(fill="x")
+        self._btn(foot, "Edit Selected", edit_selected, small=True).pack(side="left", padx=(0, 6))
+        self._btn(foot, "Delete Selected", delete_selected, danger=True, small=True).pack(side="left")
+        self._btn(foot, "Close", win.destroy, small=True).pack(side="right")
+
+        self._register_window_refresher(win, refresh_hub)
+        refresh_hub()
+
+    # ------------------------------------------------------------------
+    # Refresh Main Window + Any Open Focused Popups
+    # ------------------------------------------------------------------
+    def _refresh_sync_badge(self) -> None:
+        if self.lan_sync.is_running:
+            self.sync_badge.config(text="● Home Sync On", fg=ACCENT)
+        else:
+            unsynced = count_unsynced_changes(self.data)
+            self.sync_badge.config(
+                text=f"Local · {unsynced} changes" if unsynced > 0 else "Local Only",
+                fg=WARN if unsynced > 0 else MUTED,
+            )
+
+    def refresh_all(self) -> None:
+        self.month_var.set(today_iso()[:7])
+        trip = str(self.data["settings"].get("activeTripTag", "")).strip()
+        if trip:
+            self.trip_badge.config(text=f"Trip: #{trip}")
+            if not self.trip_badge.winfo_ismapped():
+                self.trip_badge.pack(side="right", padx=(6, 0))
+        else:
+            self.trip_badge.pack_forget()
+
+        self._refresh_sync_badge()
+
+        # Refresh any currently open view popups
+        alive: list[tuple[tk.Toplevel, Callable[[], None]]] = []
+        for win, fn in self._open_refreshers:
+            try:
+                if win.winfo_exists():
+                    fn()
+                    alive.append((win, fn))
+            except Exception:
+                pass
+        self._open_refreshers = alive
+
+    # ------------------------------------------------------------------
+    # ACTION 0: OVERVIEW / BALANCES POPUP (Balances + Cash Flow + Upcoming Due)
+    # ------------------------------------------------------------------
+    def open_overview_window(self) -> None:
+        win, outer = self._create_themed_dialog(
+            "Overview — Balances, Cash-Flow Projections & Upcoming Schedule",
+            1260,
+            675,
+            resizable=True,
+            modal=False,
+            singleton_key="overview_win",
+        )
+        if getattr(win, "_built", False):
+            self.refresh_all()
+            return
+        setattr(win, "_built", True)
+
+        body = tk.Frame(outer, bg=SURFACE)
+        body.pack(fill="both", expand=True, padx=12, pady=10)
+
+        # 6 Estimated Balance Cards: 4 Cash Categories (Cash in Hand, Cash in Bank, Cash in Brokerage, Cash in IRA) + CDs + CC Debt
+        kpi_row = tk.Frame(body, bg=SURFACE)
+        kpi_row.pack(fill="x", pady=(0, 10))
+        for i in range(6):
+            kpi_row.columnconfigure(i, weight=1, uniform="ov_kpi")
+
+        kpi_labels: dict[str, tuple[tk.Label, tk.Label]] = {}
+        bal_specs = [
+            ("cash_hand", "CASH IN HAND", ACCENT, ACCENT),
+            ("cash", "CASH IN BANK", ACCENT, ACCENT),
+            ("brokerage", "CASH IN BROKERAGE", CTRL_BORDER, BORDER),
+            ("ira", "CASH IN IRA", CTRL_BORDER, BORDER),
+            ("cds", "CDs (EST. BAL)", CTRL_BORDER, FG),
+            ("cc_debt", "CC DEBT (CYCLE / TOTAL)", CTRL_BORDER, WARN),
+        ]
+        for idx, (key, title, b_col, val_col) in enumerate(bal_specs):
+            card_wrap = self._card(kpi_row, bg=BG, border_color=b_col, parent_bg=SURFACE)
+            card_wrap.grid(row=0, column=idx, sticky="nsew", padx=(0 if idx == 0 else 6, 0))
+            card = card_wrap.body
+            tk.Label(card, text=title, bg=BG, fg=MUTED, font=self._font(-2, bold=True)).pack(
+                anchor="w", padx=6, pady=(2, 2)
+            )
+            val_lbl = tk.Label(card, text="$0.00", bg=BG, fg=val_col, font=self._font(5, bold=True))
+            val_lbl.pack(anchor="w", padx=6)
+            sub_lbl = tk.Label(
+                card, text="", bg=BG, fg=MUTED, font=self._font(-2), anchor="w", justify="left", wraplength=180
+            )
+            sub_lbl.pack(anchor="w", padx=6, pady=(2, 2))
+            kpi_labels[key] = (val_lbl, sub_lbl)
+        self.kpi_labels = kpi_labels
+
+        # Cash-Flow, Projections & Interim Strip
+        strip_wrap = self._card(body, bg=BG, border_color=CTRL_BORDER, parent_bg=SURFACE)
+        strip_wrap.pack(fill="x", pady=(0, 10))
+        strip = strip_wrap.body
+        strip_left = tk.Frame(strip, bg=BG)
+        strip_left.pack(side="left", fill="x", expand=True, padx=6, pady=2)
+        cashflow_lbl = tk.Label(strip_left, text="", bg=BG, fg=FG, font=self._font(0, bold=True), anchor="w")
+        cashflow_lbl.pack(fill="x")
+        proj_lbl = tk.Label(strip_left, text="", bg=BG, fg=MUTED, font=self._font(-1), anchor="w")
+        proj_lbl.pack(fill="x", pady=(2, 0))
+        interim_btn = self._btn(strip, "View Interim Expenses (0)", self.open_interim_expenses_window, small=True)
+        interim_btn.pack(side="right", padx=(6, 4))
+
+        # Upcoming Deposits & Expenses
+        up_wrap = self._card(body, bg=BG, border_color=CTRL_BORDER, parent_bg=SURFACE)
+        up_wrap.pack(fill="both", expand=True, pady=(0, 8))
+        uc = up_wrap.body
+        uh = tk.Frame(uc, bg=BG)
+        uh.pack(fill="x", padx=6, pady=(2, 6))
+        tk.Label(
+            uh, text="Upcoming Deposits & Expenses (Next 35 Days)", bg=BG, fg=BORDER, font=self._font(1, bold=True)
+        ).pack(side="left")
+        self._btn(uh, "Fixed Expenses...", self.open_view_budgets_dialog, small=True).pack(side="right")
+        self._btn(uh, "Fixed Income...", self.open_view_income_dialog, small=True).pack(side="right", padx=(0, 6))
+
+        ucols = ("due", "name", "kind", "amount")
+        u_box = tk.Frame(uc, bg=BG)
+        u_box.pack(fill="both", expand=True, padx=6, pady=(0, 6))
+        tree = ttk.Treeview(u_box, columns=ucols, show="headings", selectmode="browse")
+        self.upcoming_tree = tree
+        for cid, lbl, w in [
+            ("due", "Date", 145),
+            ("name", "Upcoming Deposit / Expense / CC Closing", 430),
+            ("kind", "Type", 180),
+            ("amount", "Amount", 130),
+        ]:
+            tree.heading(cid, text=lbl)
+            tree.column(cid, width=w, anchor="e" if cid == "amount" else "w")
+        vsb = ttk.Scrollbar(u_box, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=vsb.set)
+        tree.pack(side="left", fill="both", expand=True)
+        vsb.pack(side="right", fill="y")
+
+        up_footer = tk.Label(uc, text="", bg=BG, fg=MUTED, font=self._font(-1), anchor="w")
+        up_footer.pack(fill="x", padx=6, pady=(0, 2))
+
+        foot = tk.Frame(body, bg=SURFACE)
+        foot.pack(fill="x")
+        sample_btn = self._btn(foot, "Load Sample Household", self.load_sample_data, small=True)
+        self._btn(foot, "All Transactions...", self.open_all_transactions_window, small=True).pack(side="left", padx=(0, 8))
+        self._btn(foot, "Close", win.destroy, small=True).pack(side="right")
+
+        def refresh_overview() -> None:
+            mk = today_iso()[:7]
+            sym = self._sym()
+            summary = compute_cash_flow_summary(self.data, mk)
+            acct_bal = compute_account_balances(self.data)
+            cc_sum = compute_credit_card_summary(self.data)
+            fc_sum = compute_fixed_costs_summary(self.data)
+            active_txs = [t for t in self.data["transactions"] if not t.get("deletedAt")]
+
+            if not active_txs and not self.data.get("banks") and not self.data.get("creditCards"):
+                if not sample_btn.winfo_ismapped():
+                    sample_btn.pack(side="left")
+            else:
+                sample_btn.pack_forget()
+
+            # 1. Cash in Hand
+            hand_rows = acct_bal.get("cashInHandRows", [])
+            hand_tot = acct_bal.get("cashInHandTotal", 0.0)
+            hand_v, hand_sub = kpi_labels["cash_hand"]
+            hand_v.config(text=format_money(hand_tot, sym), fg=DANGER if hand_tot < 0 else ACCENT)
+            hand_sub.config(
+                text="\n".join(f"{r['label']}: {format_money(r['estimatedBalance'], sym)}" for r in hand_rows[:4])
+                if hand_rows else "Wallet / Cash in Hand\n(Add in Accounts & Cards)"
+            )
+
+            # 2. Cash in Bank (Checking, Savings & Bank Debit — listed individually)
+            bank_rows = acct_bal.get("bankCashRows", [])
+            bank_tot = acct_bal.get("cashInBankTotal", round_money(acct_bal["checkingTotal"] + acct_bal["savingsTotal"] + acct_bal["debitTotal"]))
+            cash_v, cash_sub = kpi_labels["cash"]
+            cash_v.config(text=format_money(bank_tot, sym), fg=DANGER if bank_tot < 0 else ACCENT)
+            if bank_rows:
+                bank_lines = [f"{r['label']}: {format_money(r['estimatedBalance'], sym)}" for r in bank_rows[:4]]
+                if len(bank_rows) > 4:
+                    bank_lines.append(f"+{len(bank_rows) - 4} more bank acct(s)")
+                cash_sub.config(text="\n".join(bank_lines))
+            else:
+                cash_sub.config(text="Bank Cash: " + format_money(0.0, sym) + "\nAdd Checking/Savings/Debit")
+
+            # 3. Cash in Brokerage (each Brokerage account updated individually)
+            brok_rows = acct_bal.get("brokerageCashRows", [])
+            brok_v, brok_sub = kpi_labels["brokerage"]
+            brok_tot = acct_bal.get("cashInBrokerageTotal", acct_bal["brokerageTotal"])
+            brok_v.config(text=format_money(brok_tot, sym), fg=DANGER if brok_tot < 0 else BORDER)
+            brok_sub.config(
+                text="\n".join(f"{r['label']}: {format_money(r['estimatedBalance'], sym)}" for r in brok_rows[:4])
+                if brok_rows else "No Brokerage acct added"
+            )
+
+            # 4. Cash in IRA (each IRA account updated individually)
+            ira_rows = acct_bal.get("iraCashRows", [])
+            ira_v, ira_sub = kpi_labels["ira"]
+            ira_tot = acct_bal.get("cashInIraTotal", acct_bal["iraTotal"])
+            ira_v.config(text=format_money(ira_tot, sym), fg=DANGER if ira_tot < 0 else BORDER)
+            ira_sub.config(
+                text="\n".join(f"{r['label']}: {format_money(r['estimatedBalance'], sym)}" for r in ira_rows[:4])
+                if ira_rows else "No IRA account added"
+            )
+
+            # 5. CDs
+            cd_rows = [r for r in acct_bal["rows"] if r["accountType"] == "CD"]
+            cd_v, cd_sub = kpi_labels["cds"]
+            cd_v.config(text=format_money(acct_bal["cdTotal"], sym))
+            cd_sub.config(
+                text="\n".join(f"{r['label']}: {format_money(r['estimatedBalance'], sym)}" for r in cd_rows[:4])
+                if cd_rows else "No CDs added yet"
+            )
+
+            cc_v, cc_sub = kpi_labels["cc_debt"]
+            cc_v.config(text=format_money(cc_sum["totalDebt"], sym), fg=WARN if cc_sum["totalDebt"] > 0 else ACCENT)
+            if cc_sum["rows"]:
+                next_close = min(r["cycleEnd"] for r in cc_sum["rows"])
+                cc_sub.config(text=f"Cycle Charges: {format_money(cc_sum['totalCycleCharges'], sym)} · Next Close: {next_close}")
+            else:
+                cc_sub.config(text="No Credit Cards added yet")
+
+            interims = [t for t in active_txs if t.get("verificationStatus") == "interim"]
+            m_safe = summary["monthlySafeToSpend"]
+            rem_fi = summary.get("remainingFixedIncome", 0.0)
+            fi_part = f" + Pending Fixed Inc: {format_money(rem_fi, sym)}" if rem_fi > 0 else ""
+            cashflow_lbl.config(
+                text=(
+                    f"LEFT TO SPEND THIS MONTH: {format_money(m_safe, sym)}   ·   "
+                    f"Received: {format_money(summary['income'], sym)}{fi_part}   −   "
+                    f"Spent: {format_money(summary['expenses'], sym)}   −   "
+                    f"Unpaid Fixed: {format_money(summary['unpaidFixedCosts'], sym)}"
+                ),
+                fg=DANGER if m_safe < 0 else FG,
+            )
+            fi_mo = summary.get("fixedIncomeMonthly", 0.0)
+            fc_mo = fc_sum["totalMonthlyFixed"]
+            net_mo = summary.get("projectedNextMonthNet", round_money(fi_mo - fc_mo))
+            one_time = summary.get("oneTimeIncome", 0.0)
+            ot_part = f"   ·   One-Time Income This Month: {format_money(one_time, sym)}" if one_time > 0 else ""
+            sgn_net = "+" if net_mo >= 0 else "-"
+            proj_lbl.config(
+                text=(
+                    f"Monthly Projection: Fixed Income {format_money(fi_mo, sym)}/mo  −  "
+                    f"Fixed Expenses {format_money(fc_mo, sym)}/mo  =  "
+                    f"Projected Net {sgn_net}{format_money(abs(net_mo), sym)}/mo{ot_part}"
+                ),
+                fg=ACCENT if net_mo >= 0 else WARN,
+            )
+            interim_btn.set_text(f"View Interim Expenses ({len(interims)})")
+
+            tree.delete(*tree.get_children())
+            up_incomes = get_upcoming_fixed_incomes(self.data, horizon_days=35)
+            up_expenses = get_upcoming_expenses(self.data, horizon_days=35)
+            combined = sorted(
+                up_incomes + up_expenses,
+                key=lambda x: (x["dueDate"], 0 if x.get("isIncome") else 1, str(x["name"]).lower()),
+            )
+            tot_in = 0.0
+            tot_out = 0.0
+            for idx, item in enumerate(combined):
+                days = int(item["daysUntil"])
+                when = f"{item['dueDate']} (Today)" if days == 0 else f"{item['dueDate']} (+{days}d)"
+                is_inc = bool(item.get("isIncome"))
+                amt_txt = f"+{format_money(item['amount'], sym)}" if is_inc else f"-{format_money(item['amount'], sym)}"
+                tree.insert("", "end", iid=f"up_{idx}", values=(when, item["name"], item["kind"], amt_txt))
+                if is_inc:
+                    tot_in = round_money(tot_in + float(item["amount"]))
+                else:
+                    tot_out = round_money(tot_out + float(item["amount"]))
+            up_footer.config(
+                text=(
+                    f"{len(combined)} upcoming item(s) in next 35 days  ·  "
+                    f"Expected Fixed Deposits: +{format_money(tot_in, sym)}  ·  "
+                    f"Upcoming Expenses / CC Closing: -{format_money(tot_out, sym)}"
+                    if combined else "No due dates scheduled yet — add Fixed Income, Fixed Expenses, or CC Closing Dates."
+                )
+            )
+
+        self._register_window_refresher(win, refresh_overview)
+        refresh_overview()
+
+    # ------------------------------------------------------------------
+    # ACTION 1: BUDGET SHEET (Profit & Loss Style — Income Top, Itemized Expenses Below)
+    # ------------------------------------------------------------------
+    def open_budget_sheet_window(self) -> None:
+        win, outer = self._create_themed_dialog(
+            "Budget Sheet — Profit & Loss (Income / Revenues & Itemized Expenses)",
+            1080,
+            700,
+            resizable=True,
+            modal=False,
+            singleton_key="budget_sheet_win",
+        )
+        if getattr(win, "_built", False):
+            self.refresh_all()
+            return
+        setattr(win, "_built", True)
+
+        body = tk.Frame(outer, bg=SURFACE)
+        body.pack(fill="both", expand=True, padx=12, pady=10)
+
+        state: dict[str, Any] = {
+            "mode": "monthly",
+            "month_key": today_iso()[:7],
+        }
+        show_zero_var = tk.BooleanVar(value=True)
+
+        # Top Control Bar
+        ctrl_card = self._card(body, bg=BG, border_color=CTRL_BORDER, parent_bg=SURFACE)
+        ctrl_card.pack(fill="x", pady=(0, 8))
+        ctrl = ctrl_card.body
+
+        btn_mo: OvalButton
+        btn_ytd: OvalButton
+        btn_ann: OvalButton
+
+        period_lbl = tk.Label(ctrl, text="", bg=BG, fg=BORDER, font=self._font(1, bold=True))
+
+        def shift_month(delta: int) -> None:
+            y, m = map(int, state["month_key"].split("-"))
+            m += delta
+            while m < 1:
+                m += 12
+                y -= 1
+            while m > 12:
+                m -= 12
+                y += 1
+            state["month_key"] = f"{y:04d}-{m:02d}"
+            refresh_sheet()
+
+        def set_mode(mode: str) -> None:
+            state["mode"] = mode
+            btn_mo.set_role("tab_active" if mode == "monthly" else "tab")
+            btn_ytd.set_role("tab_active" if mode == "ytd" else "tab")
+            btn_ann.set_role("tab_active" if mode == "annual" else "tab")
+            refresh_sheet()
+
+        btn_mo = self._btn(ctrl, "MONTHLY", lambda: set_mode("monthly"), role="tab_active", small=True)
+        btn_ytd = self._btn(ctrl, "YTD", lambda: set_mode("ytd"), role="tab", small=True)
+        btn_ann = self._btn(ctrl, "ANNUAL (12-MO)", lambda: set_mode("annual"), role="tab", small=True)
+        btn_mo.pack(side="left", padx=(4, 4))
+        btn_ytd.pack(side="left", padx=(0, 4))
+        btn_ann.pack(side="left", padx=(0, 12))
+
+        self._btn(ctrl, "◀", lambda: shift_month(-1), small=True).pack(side="left", padx=(0, 6))
+        period_lbl.pack(side="left", padx=(0, 6))
+        self._btn(ctrl, "▶", lambda: shift_month(1), small=True).pack(side="left", padx=(0, 12))
+
+        tk.Checkbutton(
+            ctrl,
+            text="Show $0 categories",
+            variable=show_zero_var,
+            command=lambda: refresh_sheet(),
+            bg=BG,
+            fg=MUTED,
+            selectcolor=BG,
+            activebackground=BG,
+            activeforeground=FG,
+            font=self._font(-1),
+        ).pack(side="left")
+
+        def do_export_pnl() -> None:
+            default_name = f"ClearBudget_PnL_{state['mode']}_{state['month_key']}.csv"
+            out = filedialog.asksaveasfilename(
+                parent=win,
+                title="Export Budget Profit & Loss Sheet (CSV)",
+                defaultextension=".csv",
+                initialfile=default_name,
+                filetypes=[("CSV Spreadsheet", "*.csv")],
+            )
+            if not out:
+                return
+            cnt = export_budget_pnl_csv(
+                self.data,
+                Path(out),
+                period_mode=state["mode"],
+                month_key=state["month_key"],
+                include_zero_rows=bool(show_zero_var.get()),
+            )
+            self._info("Budget P&L Exported", f"Saved {cnt} P&L rows to:\n{out}", parent=win)
+
+        self._btn(ctrl, "Export P&L (CSV)", do_export_pnl, small=True).pack(side="right", padx=(6, 4))
+
+        # 3 Classic Budget P&L Summary Cards: Total Income, Total Expenses (vs Budget), Net Profit / (Loss)
+        kpi_row = tk.Frame(body, bg=SURFACE)
+        kpi_row.pack(fill="x", pady=(0, 8))
+        for i in range(3):
+            kpi_row.columnconfigure(i, weight=1, uniform="pnl_kpi")
+
+        pnl_kpis: dict[str, tuple[tk.Label, tk.Label]] = {}
+        for idx, (k, title, b_col, v_col) in enumerate([
+            ("inc", "TOTAL INCOME / REVENUES", ACCENT, ACCENT),
+            ("exp", "TOTAL EXPENSES (VS BUDGET)", CTRL_BORDER, WARN),
+            ("net", "NET PROFIT / (LOSS)", BORDER, FG),
+        ]):
+            cw = self._card(kpi_row, bg=BG, border_color=b_col, parent_bg=SURFACE)
+            cw.grid(row=0, column=idx, sticky="nsew", padx=(0 if idx == 0 else 8, 0))
+            tk.Label(cw.body, text=title, bg=BG, fg=MUTED, font=self._font(-2, bold=True)).pack(anchor="w", padx=6, pady=(2, 1))
+            vl = tk.Label(cw.body, text="$0.00", bg=BG, fg=v_col, font=self._font(6, bold=True))
+            vl.pack(anchor="w", padx=6)
+            sl = tk.Label(cw.body, text="", bg=BG, fg=MUTED, font=self._font(-2), anchor="w")
+            sl.pack(anchor="w", padx=6, pady=(1, 2))
+            pnl_kpis[k] = (vl, sl)
+
+        # Budget Statement Table matching exact spreadsheet layout:
+        # Category | Item | Projected | Actual | Over/Under
+        sheet_wrap = self._card(body, bg=BG, border_color=CTRL_BORDER, parent_bg=SURFACE)
+        sheet_wrap.pack(fill="both", expand=True, pady=(0, 8))
+        s_box = tk.Frame(sheet_wrap.body, bg=BG)
+        s_box.pack(fill="both", expand=True, padx=4, pady=4)
+
+        cols = ("category", "item", "projected", "actual", "over_under")
+        tree = ttk.Treeview(s_box, columns=cols, show="headings", selectmode="browse")
+        self.budget_sheet_tree = tree
+        for cid, lbl, w in [
+            ("category", "Category", 125),
+            ("item", "Item (Double-click to set Projected budget)", 380),
+            ("projected", "Projected", 145),
+            ("actual", "Actual", 145),
+            ("over_under", "Over/Under", 160),
+        ]:
+            tree.heading(cid, text=lbl)
+            tree.column(cid, width=w, anchor="e" if cid in ("projected", "actual", "over_under") else "w")
+
+        tree.tag_configure("sec_hdr", foreground=BORDER, font=self._font(0, bold=True))
+        tree.tag_configure("grp_hdr", foreground=FG, font=self._font(0, bold=True))
+        tree.tag_configure("inc_tot", foreground=ACCENT, font=self._font(0, bold=True))
+        tree.tag_configure("cat_sub", foreground=FG, font=self._font(-1, bold=True))
+        tree.tag_configure("exp_tot", foreground=WARN, font=self._font(0, bold=True))
+        tree.tag_configure("under_bud", foreground=ACCENT)
+        tree.tag_configure("near_bud", foreground=WARN)
+        tree.tag_configure("over_bud", foreground=DANGER, font=self._font(-1, bold=True))
+        tree.tag_configure("net_pos", foreground=ACCENT, font=self._font(1, bold=True))
+        tree.tag_configure("net_neg", foreground=DANGER, font=self._font(1, bold=True))
+
+        vsb = ttk.Scrollbar(s_box, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=vsb.set)
+        tree.pack(side="left", fill="both", expand=True)
+        vsb.pack(side="right", fill="y")
+
+        row_meta: dict[str, dict[str, Any]] = {}
+
+        def _fmt_signed(val: float, sym: str) -> str:
+            if abs(val) < 0.005:
+                return format_money(0.0, sym)
+            return f"+{format_money(val, sym)}" if val > 0 else f"-{format_money(abs(val), sym)}"
+
+        def refresh_sheet() -> None:
+            tree.delete(*tree.get_children())
+            row_meta.clear()
+            sym = self._sym()
+            pnl = compute_budget_pnl_sheet(self.data, period_mode=state["mode"], month_key=state["month_key"])
+            period_lbl.config(text=f"Budget Statement  ·  {pnl['periodLabel']}")
+            show_z = bool(show_zero_var.get())
+
+            # Update 3 Budget Statement KPI cards
+            iv, isub = pnl_kpis["inc"]
+            iv.config(text=format_money(pnl["totalIncomeActual"], sym))
+            isub.config(
+                text=f"Projected: {format_money(pnl['totalIncomeBudgeted'], sym)}  ·  Over/Under: {_fmt_signed(pnl['totalIncomeVariance'], sym)}"
+            )
+
+            ev, esub = pnl_kpis["exp"]
+            ev.config(
+                text=format_money(pnl["totalExpenseActual"], sym),
+                fg=DANGER if pnl["totalExpenseVariance"] < 0 else WARN,
+            )
+            exp_pct = int(round((pnl["totalExpenseActual"] / pnl["totalExpenseBudgeted"]) * 100)) if pnl["totalExpenseBudgeted"] > 0 else 0
+            esub.config(
+                text=f"Projected: {format_money(pnl['totalExpenseBudgeted'], sym)} ({exp_pct}% used)  ·  Over/Under: {_fmt_signed(pnl['totalExpenseVariance'], sym)}"
+            )
+
+            nv, nsub = pnl_kpis["net"]
+            nv.config(text=_fmt_signed(pnl["netActual"], sym), fg=ACCENT if pnl["netActual"] >= 0 else DANGER)
+            nsub.config(
+                text=f"Projected Net: {_fmt_signed(pnl['netBudgeted'], sym)}  ·  Savings Rate: {pnl['savingsRateActualPct']:.1f}%"
+            )
+
+            # SECTION 1: INCOME / REVENUES
+            tree.insert("", "end", iid="hdr_inc", values=("", "INCOME / REVENUES", "", "", ""), tags=("sec_hdr",))
+            for idx, r in enumerate(pnl["incomeCategoryRows"]):
+                iid = f"inc::{idx}::{r['id']}"
+                row_meta[iid] = r
+                tag = ("under_bud",) if r["statusLevel"] == "under" else (("near_bud",) if r["statusLevel"] == "near" else ())
+                tree.insert(
+                    "",
+                    "end",
+                    iid=iid,
+                    values=(
+                        "",
+                        r["name"],
+                        format_money(r["budgeted"], sym),
+                        format_money(r["actual"], sym),
+                        _fmt_signed(r["variance"], sym),
+                    ),
+                    tags=tag,
+                )
+            tree.insert(
+                "",
+                "end",
+                iid="tot_inc",
+                values=(
+                    "",
+                    "TOTAL INCOME / REVENUES",
+                    format_money(pnl["totalIncomeBudgeted"], sym),
+                    format_money(pnl["totalIncomeActual"], sym),
+                    _fmt_signed(pnl["totalIncomeVariance"], sym),
+                ),
+                tags=("inc_tot",),
+            )
+            tree.insert("", "end", iid="sp_1", values=("", "", "", "", ""))
+
+            # SECTION 2: FIXED / RECURRING MONTHLY EXPENSES
+            tree.insert("", "end", iid="hdr_exp", values=("", "FIXED / RECURRING MONTHLY EXPENSES", "", "", ""), tags=("sec_hdr",))
+            for r in pnl["fixedExpenseRows"]:
+                if not show_z and r["budgeted"] == 0 and r["actual"] == 0:
+                    continue
+                iid = f"fexp::{r['id']}"
+                row_meta[iid] = r
+                st_lvl = r["statusLevel"]
+                tags = ("over_bud",) if st_lvl == "over" else (("near_bud",) if st_lvl == "near" else (("under_bud",) if st_lvl == "under" else ()))
+                cnt_txt = f" ({r['txCount']})" if r.get("txCount", 0) > 1 else ""
+                tree.insert(
+                    "",
+                    "end",
+                    iid=iid,
+                    values=(
+                        "",
+                        f"{r['name']}{cnt_txt}",
+                        format_money(r["budgeted"], sym),
+                        format_money(r["actual"], sym),
+                        _fmt_signed(r["variance"], sym),
+                    ),
+                    tags=tags,
+                )
+            tree.insert(
+                "",
+                "end",
+                iid="sub_fx",
+                values=(
+                    "",
+                    "Subtotal — Fixed/Recurring Expenses",
+                    format_money(pnl["totalFixedExpenseBudgeted"], sym),
+                    format_money(pnl["totalFixedExpenseActual"], sym),
+                    _fmt_signed(pnl["totalFixedExpenseVariance"], sym),
+                ),
+                tags=("cat_sub",),
+            )
+            tree.insert("", "end", iid="sp_2", values=("", "", "", "", ""))
+
+            # SECTION 3: REGULAR EXPENSES (Grouped into GENERAL, TAXES, INSURANCE, HOME, VEHICLE)
+            tree.insert("", "end", iid="hdr_reg", values=("", "REGULAR EXPENSES", "", "", ""), tags=("sec_hdr",))
+            for grp in pnl["regularExpenseGroups"]:
+                g_key = grp["groupKey"]
+                vis_rows = [r for r in grp["rows"] if show_z or r["budgeted"] != 0 or r["actual"] != 0]
+                if not vis_rows and not show_z:
+                    continue
+                tree.insert("", "end", iid=f"grp::{g_key}", values=(grp["groupTitle"], "", "", "", ""), tags=("grp_hdr",))
+                for idx, r in enumerate(vis_rows):
+                    iid = f"rexp::{g_key}::{r['id'] or idx}"
+                    row_meta[iid] = r
+                    st_lvl = r["statusLevel"]
+                    tags = ("over_bud",) if st_lvl == "over" else (("near_bud",) if st_lvl == "near" else (("under_bud",) if st_lvl == "under" else ()))
+                    cnt_txt = f" ({r['txCount']})" if r.get("txCount", 0) > 1 else ""
+                    tree.insert(
+                        "",
+                        "end",
+                        iid=iid,
+                        values=(
+                            "",
+                            f"{r['name']}{cnt_txt}",
+                            format_money(r["budgeted"], sym),
+                            format_money(r["actual"], sym),
+                            _fmt_signed(r["variance"], sym),
+                        ),
+                        tags=tags,
+                    )
+                tree.insert(
+                    "",
+                    "end",
+                    iid=f"sub::{g_key}",
+                    values=(
+                        "",
+                        grp["subtotalLabel"],
+                        format_money(grp["totalBudgeted"], sym),
+                        format_money(grp["totalActual"], sym),
+                        _fmt_signed(grp["totalVariance"], sym),
+                    ),
+                    tags=("cat_sub",),
+                )
+                tree.insert("", "end", iid=f"sp_grp_{g_key}", values=("", "", "", "", ""))
+
+            # TOTAL EXPENSES + NET PROFIT / (LOSS)
+            tree.insert(
+                "",
+                "end",
+                iid="tot_exp",
+                values=(
+                    "",
+                    "TOTAL EXPENSES",
+                    format_money(pnl["totalExpenseBudgeted"], sym),
+                    format_money(pnl["totalExpenseActual"], sym),
+                    _fmt_signed(pnl["totalExpenseVariance"], sym),
+                ),
+                tags=("exp_tot",),
+            )
+            net_tag = "net_pos" if pnl["netActual"] >= 0 else "net_neg"
+            tree.insert(
+                "",
+                "end",
+                iid="net_bottom",
+                values=(
+                    "",
+                    f"NET PROFIT / (LOSS)  (Savings Rate: {pnl['savingsRateActualPct']:.1f}%)",
+                    _fmt_signed(pnl["netBudgeted"], sym),
+                    _fmt_signed(pnl["netActual"], sym),
+                    _fmt_signed(pnl["netVariance"], sym),
+                ),
+                tags=(net_tag,),
+            )
+
+        def edit_selected_pnl_row(_e: Any = None) -> None:
+            sel = tree.selection()
+            if not sel:
+                self._info("Select an Item", "Click any Income or Expense item row first to set or edit its Projected budget.", parent=win)
+                return
+            meta = row_meta.get(sel[0])
+            if not meta:
+                return
+            rk = meta.get("rowKind")
+            item_id = meta.get("id", "")
+            if rk == "fixed_income":
+                fi = next((x for x in self.data.get("fixedIncomes", []) if x["id"] == item_id), None)
+                if fi:
+                    self.open_add_income_dialog(existing_fixed=fi, parent=win)
+                else:
+                    self.open_add_income_dialog(default_fixed=True, parent=win)
+            elif rk == "tx_income":
+                self.open_view_income_dialog()
+            elif rk == "fixed_expense":
+                cat = next((c for c in self.data.get("categories", []) if c["id"] == item_id), None)
+                if cat:
+                    self.open_category_dialog(existing=cat, parent=win)
+            elif rk == "regular_expense" and item_id:
+                cat = next((c for c in self.data.get("categories", []) if c["id"] == item_id), None)
+                if not cat:
+                    return
+                new_val = self._ask_float(
+                    "Set Projected Monthly Budget",
+                    f"Projected monthly budget for '{cat['name']}' ({self._sym().strip()}):",
+                    initial=float(cat.get("monthlyBudget", 0.0)),
+                    min_val=0.0,
+                    parent=win,
+                )
+                if new_val is None:
+                    return
+                cat["monthlyBudget"] = round_money(new_val)
+                cat["updatedAt"] = now_ms()
+                self.persist(f"Set projected monthly budget for '{cat['name']}' to {format_money(new_val, self._sym())}.")
+
+        def add_budget_category() -> None:
+            group_choices = [
+                ("FIXED / RECURRING", "fixed"),
+                ("GENERAL", "general"),
+                ("TAXES", "taxes"),
+                ("INSURANCE", "insurance"),
+                ("HOME", "home"),
+                ("VEHICLE", "vehicle"),
+            ]
+            lbl_to_key = {lbl: key for lbl, key in group_choices}
+            key_to_lbl = {key: lbl for lbl, key in group_choices}
+
+            # Smart default group based on whichever section/row is currently selected
+            init_grp_lbl = "GENERAL"
+            sel = tree.selection()
+            if sel:
+                sid = sel[0]
+                if sid in ("hdr_exp", "sub_fx") or sid.startswith("fexp::"):
+                    init_grp_lbl = "FIXED / RECURRING"
+                elif sid.startswith("grp::") or sid.startswith("sub::"):
+                    gk = sid.split("::", 1)[1]
+                    init_grp_lbl = key_to_lbl.get(gk, "GENERAL")
+                elif sid.startswith("rexp::"):
+                    parts = sid.split("::")
+                    if len(parts) >= 2:
+                        init_grp_lbl = key_to_lbl.get(parts[1], "GENERAL")
+
+            dlg, d_outer = self._create_themed_dialog("Add Budget Category", 500, 290, parent=win)
+            d_body = tk.Frame(d_outer, bg=SURFACE)
+            d_body.pack(fill="both", expand=True, padx=16, pady=12)
+            d_body.columnconfigure(1, weight=1)
+
+            grp_v = tk.StringVar(value=init_grp_lbl)
+            name_v = tk.StringVar(value="")
+            bud_v = tk.StringVar(value="0.00")
+
+            tk.Label(d_body, text="Section / Group:", bg=SURFACE, fg=MUTED, font=self._font(-1)).grid(
+                row=0, column=0, sticky="w", pady=6, padx=(0, 10)
+            )
+            self._dropdown(d_body, grp_v, [lbl for lbl, _ in group_choices], width=28).grid(
+                row=0, column=1, sticky="ew", pady=6
+            )
+
+            tk.Label(d_body, text="Category Name:", bg=SURFACE, fg=MUTED, font=self._font(-1)).grid(
+                row=1, column=0, sticky="w", pady=6, padx=(0, 10)
+            )
+            e_cname = self._entry(d_body, name_v, width=28)
+            e_cname.grid(row=1, column=1, sticky="ew", pady=6)
+
+            tk.Label(
+                d_body, text=f"Projected Monthly ({self._sym().strip()}):", bg=SURFACE, fg=MUTED, font=self._font(-1)
+            ).grid(row=2, column=0, sticky="w", pady=6, padx=(0, 10))
+            e_cbud = self._entry(d_body, bud_v, width=28)
+            e_cbud.grid(row=2, column=1, sticky="ew", pady=6)
+
+            def save_new_cat(_e: Any = None) -> None:
+                cname = name_v.get().strip()
+                if not cname:
+                    self._error("Missing Name", "Please enter a category name.", parent=dlg)
+                    return
+                try:
+                    proj = round_money(
+                        float(bud_v.get().replace("$", "").replace("€", "").replace("£", "").replace(",", "").strip() or 0.0)
+                    )
+                    if proj < 0:
+                        raise ValueError
+                except ValueError:
+                    self._error("Invalid Amount", "Projected Monthly budget must be 0 or greater.", parent=dlg)
+                    return
+
+                gkey = lbl_to_key.get(grp_v.get().strip(), "general")
+                is_fx = gkey == "fixed"
+                now = now_ms()
+                self.data.setdefault("categories", []).append(
+                    {
+                        "id": generate_id("cat"),
+                        "name": cname,
+                        "emoji": "",
+                        "color": ACCENT,
+                        "monthlyBudget": proj,
+                        "rollover": False,
+                        "kind": "expense",
+                        "isFixedCost": is_fx,
+                        "budgetGroup": gkey,
+                        "fixedKind": "bill" if is_fx else "",
+                        "frequency": "monthly",
+                        "updatedAt": now,
+                        "deviceId": self.data["settings"]["deviceId"],
+                    }
+                )
+                dlg.destroy()
+                self.persist(f"Added '{cname}' under {grp_v.get().strip()}.")
+
+            e_cname.bind_entry("<Return>", save_new_cat)
+            e_cbud.bind_entry("<Return>", save_new_cat)
+            d_btns = tk.Frame(d_body, bg=SURFACE)
+            d_btns.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(14, 0))
+            self._btn(d_btns, "Cancel", dlg.destroy, small=True).pack(side="left")
+            self._btn(d_btns, "Add Category", save_new_cat, primary=True, small=True).pack(side="right")
+            e_cname.focus_set()
+
+        def delete_budget_category() -> None:
+            sel = tree.selection()
+            if not sel:
+                self._info("Select a Category", "Click a category row in the Budget Statement first.", parent=win)
+                return
+            meta = row_meta.get(sel[0])
+            if not meta:
+                self._info("Select a Category", "Section headers and totals cannot be deleted — click a category row.", parent=win)
+                return
+            rk = meta.get("rowKind")
+            item_id = meta.get("id", "")
+            if rk in ("fixed_expense", "regular_expense") and item_id:
+                cat = next((c for c in self.data.get("categories", []) if c["id"] == item_id), None)
+                if not cat:
+                    return
+                if not self._ask_yesno(
+                    "Delete Category",
+                    f"Delete '{cat['name']}' from your Budget Statement and expense dropdown?",
+                    warning=True,
+                    parent=win,
+                ):
+                    return
+                now = now_ms()
+                cat["deletedAt"] = now
+                cat["updatedAt"] = now
+                for rec in self.data.get("recurringExpenses", []):
+                    if not rec.get("deletedAt") and rec.get("isFixedCategory") and rec.get("categoryId") == cat["id"]:
+                        rec["deletedAt"] = now
+                        rec["active"] = False
+                        rec["updatedAt"] = now
+                self.persist(f"Deleted category '{cat['name']}'.")
+            elif rk == "fixed_income" and item_id:
+                fi = next((x for x in self.data.get("fixedIncomes", []) if x["id"] == item_id), None)
+                if not fi:
+                    return
+                if not self._ask_yesno(
+                    "Delete Fixed Income",
+                    f"Remove recurring income '{fi['name']}'?",
+                    warning=True,
+                    parent=win,
+                ):
+                    return
+                now = now_ms()
+                fi["deletedAt"] = now
+                fi["updatedAt"] = now
+                self.persist(f"Deleted fixed income '{fi['name']}'.")
+            else:
+                self._info("Select a Category", "Click a Fixed or Regular expense category row to delete it.", parent=win)
+
+        tree.bind("<Double-1>", edit_selected_pnl_row)
+
+        def add_expense_from_budget() -> None:
+            sel = tree.selection()
+            def_mode = "regular"
+            def_cid: str | None = None
+            if sel:
+                meta = row_meta.get(sel[0])
+                if meta:
+                    if meta.get("rowKind") == "fixed_expense":
+                        def_mode = "fixed"
+                        def_cid = meta.get("id") or None
+                    elif meta.get("rowKind") == "regular_expense":
+                        def_mode = "regular"
+                        def_cid = meta.get("id") or None
+                elif sel[0] in ("hdr_exp", "sub_fx"):
+                    def_mode = "fixed"
+            self.open_enter_expense_dialog(default_mode=def_mode, default_cat_id=def_cid, parent=win)
+
+        def view_selected_category_entries() -> None:
+            sel = tree.selection()
+            if not sel:
+                self._info(
+                    "Select a Category",
+                    "Click any Income or Expense category row in the Budget Sheet first to view & edit its individual entries.",
+                    parent=win,
+                )
+                return
+            meta = row_meta.get(sel[0])
+            if not meta:
+                self._info(
+                    "Select a Category",
+                    "Click an individual Income or Expense category row (not a header or total).",
+                    parent=win,
+                )
+                return
+            self.open_budget_category_entries_window(
+                meta=dict(meta),
+                period_mode=state["mode"],
+                month_key=state["month_key"],
+                parent=win,
+            )
+
+        foot = tk.Frame(body, bg=SURFACE)
+        foot.pack(fill="x")
+        self._btn(foot, "View / Edit Entries", view_selected_category_entries, primary=True, small=True).pack(side="left", padx=(0, 6))
+        self._btn(foot, "Set Projected", edit_selected_pnl_row, small=True).pack(side="left", padx=(0, 6))
+        self._btn(foot, "+ Add Cat", add_budget_category, small=True).pack(side="left", padx=(0, 6))
+        self._btn(foot, "Del Cat", delete_budget_category, danger=True, small=True).pack(side="left", padx=(0, 10))
+        self._btn(foot, "+ Income", lambda: self.open_add_income_dialog(parent=win), small=True).pack(side="left", padx=(0, 6))
+        self._btn(foot, "+ Expense", add_expense_from_budget, small=True).pack(side="left", padx=(0, 6))
+        self._btn(foot, "Close", win.destroy, small=True).pack(side="right")
+
+        self._register_window_refresher(win, refresh_sheet)
+        refresh_sheet()
+
+    def open_budget_category_entries_window(
+        self,
+        meta: dict[str, Any],
+        period_mode: str = "monthly",
+        month_key: str | None = None,
+        parent: tk.Misc | None = None,
+    ) -> None:
+        """Drill-down window showing every transaction that sums into a Budget Sheet row, with inline editing."""
+        mk = month_key or today_iso()[:7]
+        rk = str(meta.get("rowKind") or "regular_expense")
+        item_id = str(meta.get("id") or "")
+        item_name = str(meta.get("name") or "Category")
+        is_income = rk not in ("fixed_expense", "regular_expense")
+
+        win, outer = self._create_themed_dialog(
+            f"Budget Entries — {item_name} ({period_mode.upper()} · {mk})",
+            980,
+            540,
+            resizable=True,
+            modal=False,
+            parent=parent,
+        )
+        body = tk.Frame(outer, bg=SURFACE)
+        body.pack(fill="both", expand=True, padx=12, pady=10)
+
+        summary_lbl = tk.Label(
+            body, text="", bg=SURFACE2, fg=BORDER, font=self._font(0, bold=True), anchor="w", padx=10, pady=6
+        )
+        summary_lbl.pack(fill="x", pady=(0, 6))
+
+        cols = ("date", "merchant", "type", "account", "status", "amount", "receipt")
+        t_box = tk.Frame(body, bg=SURFACE)
+        t_box.pack(fill="both", expand=True, pady=(0, 8))
+        tree = ttk.Treeview(t_box, columns=cols, show="headings", selectmode="browse")
+        self.budget_drill_tree = tree
+        for cid, lbl, w in [
+            ("date", "Date", 100),
+            ("merchant", "Paid To / Source", 240),
+            ("type", "Method / Type", 120),
+            ("account", "Entity / Card", 190),
+            ("status", "Status", 85),
+            ("amount", "Amount", 110),
+            ("receipt", "Receipt", 70),
+        ]:
+            tree.heading(cid, text=lbl)
+            tree.column(cid, width=w, anchor="e" if cid == "amount" else "w")
+        vsb = ttk.Scrollbar(t_box, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=vsb.set)
+        tree.pack(side="left", fill="both", expand=True)
+        vsb.pack(side="right", fill="y")
+
+        def refresh_drill() -> None:
+            tree.delete(*tree.get_children())
+            sym = self._sym()
+            bank_by_id = {b["id"]: b for b in self.data.get("banks", [])}
+            card_by_id = {c["id"]: c for c in self.data.get("creditCards", [])}
+            rows = get_budget_row_transactions(
+                self.data, rk, item_id=item_id, item_name=item_name, period_mode=period_mode, month_key=mk
+            )
+            tot = round_money(sum(float(t.get("amount", 0.0)) for t in rows))
+            summary_lbl.config(
+                text=(
+                    f"{item_name}   ·   Period: {period_mode.upper()} ({mk})   ·   "
+                    f"Entries: {len(rows)}   ·   Total: {format_money(tot, sym)}   ·   "
+                    "Double-click any entry to Edit"
+                )
+            )
+            for tx in rows:
+                t_kind = self._classify_tx_channel(tx, bank_by_id, card_by_id)
+                if tx.get("creditCardId") and tx["creditCardId"] in card_by_id:
+                    acct = format_card_label(card_by_id[tx["creditCardId"]])
+                elif tx.get("bankId") and tx["bankId"] in bank_by_id:
+                    acct = format_account_label(bank_by_id[tx["bankId"]])
+                else:
+                    acct = str(tx.get("paymentLabel") or t_kind)
+                st = "Interim" if tx.get("verificationStatus") == "interim" else "Verified ✓"
+                amt_txt = (
+                    f"+{format_money(tx.get('amount', 0.0), sym)}"
+                    if is_income
+                    else f"-{format_money(tx.get('amount', 0.0), sym)}"
+                )
+                tree.insert(
+                    "",
+                    "end",
+                    iid=tx["id"],
+                    values=(
+                        tx.get("date", ""),
+                        tx.get("merchant", ""),
+                        t_kind,
+                        acct,
+                        st,
+                        amt_txt,
+                        "Yes" if tx.get("receiptId") else "—",
+                    ),
+                )
+
+        def edit_entry(_e: Any = None) -> None:
+            sel = tree.selection()
+            if not sel:
+                self._info("Select an Entry", "Click a transaction row first to edit it.", parent=win)
+                return
+            tx = next((t for t in self.data["transactions"] if t["id"] == sel[0]), None)
+            if not tx:
+                return
+            if tx.get("type") == "income":
+                self.open_add_income_dialog(existing=tx, parent=win)
+            else:
+                self.open_enter_expense_dialog(existing=tx, parent=win)
+
+        def add_entry() -> None:
+            if is_income:
+                self.open_add_income_dialog(parent=win)
+            else:
+                self.open_enter_expense_dialog(
+                    default_mode="fixed" if rk == "fixed_expense" else "regular",
+                    default_cat_id=item_id or None,
+                    parent=win,
+                )
+
+        def del_entry() -> None:
+            sel = tree.selection()
+            if not sel:
+                return
+            tx = next((t for t in self.data["transactions"] if t["id"] == sel[0]), None)
+            if not tx:
+                return
+            if not self._ask_yesno("Delete Entry", f"Delete '{tx['merchant']}' ({format_money(tx['amount'], self._sym())})?", warning=True, parent=win):
+                return
+            now = now_ms()
+            tx["deletedAt"] = now
+            tx["updatedAt"] = now
+            self.persist(f"Deleted entry '{tx['merchant']}'.")
+
+        tree.bind("<Double-1>", edit_entry)
+
+        foot = tk.Frame(body, bg=SURFACE)
+        foot.pack(fill="x")
+        self._btn(foot, "Edit Entry", edit_entry, primary=True, small=True).pack(side="left", padx=(0, 6))
+        self._btn(foot, "+ Add Entry", add_entry, small=True).pack(side="left", padx=(0, 6))
+        if not is_income:
+            self._btn(foot, "Recategorize", lambda: self._recategorize_from_tree(tree, parent=win), small=True).pack(
+                side="left", padx=(0, 6)
+            )
+        self._btn(
+            foot,
+            "View Receipt",
+            lambda: (tree.selection() and self._open_receipt_viewer_for_tx_id(tree.selection()[0], parent=win)),
+            small=True,
+        ).pack(side="left")
+        self._btn(foot, "Close", win.destroy, small=True).pack(side="right", padx=(6, 0))
+        self._btn(foot, "Delete Entry", del_entry, danger=True, small=True).pack(side="right")
+
+        self._register_window_refresher(win, refresh_drill)
+        refresh_drill()
+
+    def _classify_tx_channel(
+        self,
+        tx: dict[str, Any],
+        bank_by_id: dict[str, dict[str, Any]],
+        card_by_id: dict[str, dict[str, Any]],
+    ) -> str:
+        """Returns clean channel type: 'Cash in Hand', 'Credit Card', 'Debit', 'Bank', 'Brokerage', or 'IRA'."""
+        if tx.get("creditCardId"):
+            return "Credit Card"
+        bid = str(tx.get("bankId") or "")
+        pm = str(tx.get("paymentMethod") or "").strip().lower()
+        if bid and bid in bank_by_id:
+            at = str(bank_by_id[bid].get("accountType") or "Checking").strip()
+            if at == "Cash in Hand":
+                return "Cash in Hand"
+            if at == "Debit":
+                return "Debit"
+            if at == "Brokerage":
+                return "Brokerage"
+            if at in ("IRA", "401K"):
+                return "IRA"
+            return "Debit" if pm == "debit" else "Bank"
+        if pm == "cash":
+            return "Cash in Hand"
+        if pm == "brokerage":
+            return "Brokerage"
+        if pm == "ira":
+            return "IRA"
+        if pm == "debit":
+            return "Debit"
+        if pm == "credit":
+            return "Credit Card"
+        return "Bank"
+
+    def open_all_expenses_window(self) -> None:
+        """
+        Combined window displaying ALL expenses across Cash in Hand, Credit Card, Debit,
+        Bank, Brokerage, and IRA simultaneously, listable/sortable by Date, Type, or Category.
+        """
+        win, outer = self._create_themed_dialog(
+            "All Expenses — Cash / CC / Debit / Bank / Brokerage / IRA",
+            1180,
+            680,
+            resizable=True,
+            modal=False,
+            singleton_key="view_all_expenses",
+        )
+        if getattr(win, "_built", False):
+            self.refresh_all()
+            return
+        setattr(win, "_built", True)
+
+        body = tk.Frame(outer, bg=SURFACE)
+        body.pack(fill="both", expand=True, padx=10, pady=8)
+
+        ctrl_card = self._card(body, bg=BG, border_color=CTRL_BORDER, parent_bg=SURFACE)
+        ctrl_card.pack(fill="x", pady=(0, 8))
+
+        list_by_var = tk.StringVar(value="Date (Newest)")
+        type_f_var = tk.StringVar(value="All Types")
+        cat_f_var = tk.StringVar(value="All Categories")
+        search_var = tk.StringVar(value="")
+        sort_state: dict[str, Any] = {"col": "date", "desc": True}
+
+        r1 = tk.Frame(ctrl_card.body, bg=BG)
+        r1.pack(fill="x", padx=6, pady=(2, 4))
+
+        def on_list_by_change(val: str) -> None:
+            if val == "Date (Newest)":
+                sort_state["col"], sort_state["desc"] = "date", True
+            elif val == "Date (Oldest)":
+                sort_state["col"], sort_state["desc"] = "date", False
+            elif val == "Type (Cash/CC/Debit/Brok)":
+                sort_state["col"], sort_state["desc"] = "channel", False
+            elif val == "Category (A–Z)":
+                sort_state["col"], sort_state["desc"] = "category", False
+            elif val == "Amount (High–Low)":
+                sort_state["col"], sort_state["desc"] = "amount", True
+            refresh_all_exp()
+
+        tk.Label(r1, text="List By:", bg=BG, fg=MUTED, font=self._font(-1, bold=True)).pack(side="left", padx=(0, 4))
+        self._dropdown(
+            r1,
+            list_by_var,
+            ["Date (Newest)", "Date (Oldest)", "Type (Cash/CC/Debit/Brok)", "Category (A–Z)", "Amount (High–Low)"],
+            width=23,
+            on_select=on_list_by_change,
+        ).pack(side="left", padx=(0, 10))
+
+        tk.Label(r1, text="Type:", bg=BG, fg=MUTED, font=self._font(-1)).pack(side="left", padx=(0, 4))
+        self.all_exp_type_drop = self._dropdown(
+            r1,
+            type_f_var,
+            ["All Types", "Cash in Hand", "Credit Card", "Debit", "Bank", "Brokerage", "IRA"],
+            width=14,
+            on_select=lambda _v: refresh_all_exp(),
+        )
+        self.all_exp_type_drop.pack(side="left", padx=(0, 10))
+
+        tk.Label(r1, text="Category:", bg=BG, fg=MUTED, font=self._font(-1)).pack(side="left", padx=(0, 4))
+        self.all_exp_cat_drop = self._dropdown(
+            r1, cat_f_var, ["All Categories"], width=20, on_select=lambda _v: refresh_all_exp()
+        )
+        self.all_exp_cat_drop.pack(side="left", padx=(0, 10))
+
+        tk.Label(r1, text="Search:", bg=BG, fg=MUTED, font=self._font(-1)).pack(side="left", padx=(0, 4))
+        e_q = self._entry(r1, search_var, width=16)
+        e_q.pack(side="left", padx=(0, 6))
+        e_q.bind_entry("<Return>", lambda _e: refresh_all_exp())
+
+        def clear_all_exp_filters() -> None:
+            type_f_var.set("All Types")
+            cat_f_var.set("All Categories")
+            search_var.set("")
+            list_by_var.set("Date (Newest)")
+            sort_state["col"], sort_state["desc"] = "date", True
+            refresh_all_exp()
+
+        self._btn(r1, "Filter", lambda: refresh_all_exp(), primary=True, small=True).pack(side="left", padx=(0, 5))
+        self._btn(r1, "Clear", clear_all_exp_filters, small=True).pack(side="left")
+
+        summary_lbl = tk.Label(
+            body, text="", bg=SURFACE2, fg=BORDER, font=self._font(-1, bold=True), anchor="w", padx=10, pady=5
+        )
+        summary_lbl.pack(fill="x", pady=(0, 6))
+
+        cols = ("date", "merchant", "channel", "account", "category", "amount", "receipt")
+        col_labels = {
+            "date": "Date",
+            "merchant": "Business / Paid To",
+            "channel": "Type",
+            "account": "Entity / Card Used",
+            "category": "Category",
+            "amount": "Amount",
+            "receipt": "Receipt",
+        }
+        t_box = tk.Frame(body, bg=SURFACE)
+        t_box.pack(fill="both", expand=True, pady=(0, 6))
+        tree = ttk.Treeview(t_box, columns=cols, show="headings", selectmode="browse")
+        self.all_expenses_tree = tree
+
+        def sort_exp_by(c: str) -> None:
+            if sort_state["col"] == c:
+                sort_state["desc"] = not sort_state["desc"]
+            else:
+                sort_state["col"] = c
+                sort_state["desc"] = c in ("date", "amount")
+            refresh_all_exp()
+
+        self._sort_all_exp_by = sort_exp_by
+
+        for cid, w in [
+            ("date", 100),
+            ("merchant", 250),
+            ("channel", 115),
+            ("account", 200),
+            ("category", 185),
+            ("amount", 110),
+            ("receipt", 65),
+        ]:
+            tree.heading(cid, text=col_labels[cid], command=lambda c=cid: sort_exp_by(c))
+            tree.column(cid, width=w, anchor="e" if cid == "amount" else "w")
+        vsb = ttk.Scrollbar(t_box, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=vsb.set)
+        tree.pack(side="left", fill="both", expand=True)
+        vsb.pack(side="right", fill="y")
+
+        displayed_txs: list[dict[str, Any]] = []
+
+        def refresh_all_exp() -> None:
+            sym = self._sym()
+            cat_vals = ["All Categories"] + sorted(
+                [c["name"] for c in self.data.get("categories", []) if not c.get("deletedAt") and c.get("kind", "expense") == "expense"],
+                key=str.lower,
+            )
+            self.all_exp_cat_drop.set_values(cat_vals)
+            if cat_f_var.get() not in cat_vals:
+                cat_f_var.set("All Categories")
+
+            cat_map = {c["id"]: c["name"] for c in self.data.get("categories", [])}
+            bank_by_id = {b["id"]: b for b in self.data.get("banks", [])}
+            card_by_id = {c["id"]: c for c in self.data.get("creditCards", [])}
+
+            tf = type_f_var.get().strip()
+            cf = cat_f_var.get().strip()
+            q = search_var.get().strip().lower()
+
+            enriched: list[dict[str, Any]] = []
+            by_chan: dict[str, float] = {
+                "Cash in Hand": 0.0,
+                "Credit Card": 0.0,
+                "Debit": 0.0,
+                "Bank": 0.0,
+                "Brokerage": 0.0,
+                "IRA": 0.0,
+            }
+            for tx in self.data.get("transactions", []):
+                if tx.get("deletedAt") or tx.get("type") != "expense":
+                    continue
+                chan = self._classify_tx_channel(tx, bank_by_id, card_by_id)
+                cname = cat_map.get(tx.get("categoryId", ""), "Misc")
+                if tx.get("creditCardId") and tx["creditCardId"] in card_by_id:
+                    acct = format_card_label(card_by_id[tx["creditCardId"]])
+                elif tx.get("bankId") and tx["bankId"] in bank_by_id:
+                    acct = format_account_label(bank_by_id[tx["bankId"]])
+                else:
+                    acct = str(tx.get("paymentLabel") or chan)
+                if tf != "All Types" and chan != tf:
+                    continue
+                if cf != "All Categories" and cname.lower() != cf.lower():
+                    continue
+                if q and q not in f"{tx.get('merchant', '')} {acct} {cname} {chan} {tx.get('date', '')}".lower():
+                    continue
+                amt = round_money(float(tx.get("amount", 0.0)))
+                by_chan[chan] = round_money(by_chan.get(chan, 0.0) + amt)
+                merch_disp = f"{tx.get('merchant', '')} [Interim]" if tx.get("verificationStatus") == "interim" else tx.get("merchant", "")
+                enriched.append(
+                    {
+                        "tx": tx,
+                        "date": str(tx.get("date", "")),
+                        "merchant": str(tx.get("merchant", "")).lower(),
+                        "merch_disp": merch_disp,
+                        "channel": chan.lower(),
+                        "chan_disp": chan,
+                        "account": acct.lower(),
+                        "acct_disp": acct,
+                        "category": cname.lower(),
+                        "cat_disp": cname,
+                        "amount": amt,
+                        "receipt": "yes" if tx.get("receiptId") else "no",
+                        "rcpt_disp": "Yes" if tx.get("receiptId") else "—",
+                    }
+                )
+
+            scol = sort_state["col"]
+            sdesc = bool(sort_state["desc"])
+            if scol == "amount":
+                enriched.sort(key=lambda r: (r["amount"], r["date"]), reverse=sdesc)
+            elif scol == "date":
+                enriched.sort(key=lambda r: (r["date"], int(r["tx"].get("updatedAt", 0))), reverse=sdesc)
+            else:
+                enriched.sort(key=lambda r: (r[scol], r["date"]), reverse=sdesc)
+
+            self._update_sort_headings(tree, col_labels, scol, sdesc)
+            tree.delete(*tree.get_children())
+            displayed_txs.clear()
+            for r in enriched:
+                displayed_txs.append(r["tx"])
+                tree.insert(
+                    "",
+                    "end",
+                    iid=r["tx"]["id"],
+                    values=(
+                        r["date"],
+                        r["merch_disp"],
+                        r["chan_disp"],
+                        r["acct_disp"],
+                        r["cat_disp"],
+                        f"-{format_money(r['amount'], sym)}",
+                        r["rcpt_disp"],
+                    ),
+                )
+
+            tot_all = round_money(sum(r["amount"] for r in enriched))
+            summary_lbl.config(
+                text=(
+                    f"Entries: {len(enriched)}   ·   Total: {format_money(tot_all, sym)}   |   "
+                    f"Cash: {format_money(by_chan['Cash in Hand'], sym)}  ·  "
+                    f"CC: {format_money(by_chan['Credit Card'], sym)}  ·  "
+                    f"Debit: {format_money(by_chan['Debit'], sym)}  ·  "
+                    f"Bank: {format_money(by_chan['Bank'], sym)}  ·  "
+                    f"Brok: {format_money(by_chan['Brokerage'], sym)}  ·  "
+                    f"IRA: {format_money(by_chan['IRA'], sym)}"
+                )
+            )
+
+        def edit_sel(_e: Any = None) -> None:
+            sel = tree.selection()
+            if not sel:
+                self._info("Select an Expense", "Click an expense row first to edit it.", parent=win)
+                return
+            tx = next((t for t in self.data["transactions"] if t["id"] == sel[0]), None)
+            if tx:
+                self.open_enter_expense_dialog(existing=tx, parent=win)
+
+        def del_sel() -> None:
+            sel = tree.selection()
+            if not sel:
+                return
+            tx = next((t for t in self.data["transactions"] if t["id"] == sel[0]), None)
+            if not tx:
+                return
+            if not self._ask_yesno("Delete Expense", f"Delete '{tx['merchant']}' ({format_money(tx['amount'], self._sym())})?", warning=True, parent=win):
+                return
+            now = now_ms()
+            tx["deletedAt"] = now
+            tx["updatedAt"] = now
+            self.persist(f"Deleted expense '{tx['merchant']}'.")
+
+        def export_shown_csv() -> None:
+            if not displayed_txs:
+                self._info("Nothing to Export", "No expenses match the current view.", parent=win)
+                return
+            out = filedialog.asksaveasfilename(
+                parent=win,
+                title=f"Export {len(displayed_txs)} Expenses to CSV",
+                defaultextension=".csv",
+                initialfile=f"clearbudget-all-expenses-{today_iso()}.csv",
+                filetypes=[("CSV Spreadsheet", "*.csv")],
+            )
+            if not out:
+                return
+            cnt = export_transactions_csv(self.data, Path(out), transactions=displayed_txs)
+            self._info("Export Complete", f"Saved {cnt} expenses to:\n{out}", parent=win)
+
+        tree.bind("<Double-1>", edit_sel)
+
+        foot = tk.Frame(body, bg=SURFACE)
+        foot.pack(fill="x")
+        self._btn(foot, "+ Add Expense", lambda: self.open_enter_expense_dialog(parent=win), primary=True, small=True).pack(
+            side="left", padx=(0, 6)
+        )
+        self._btn(foot, "Edit Entry", edit_sel, small=True).pack(side="left", padx=(0, 6))
+        self._btn(foot, "Recategorize", lambda: self._recategorize_from_tree(tree, parent=win), small=True).pack(
+            side="left", padx=(0, 6)
+        )
+        self._btn(
+            foot,
+            "View Receipt",
+            lambda: (tree.selection() and self._open_receipt_viewer_for_tx_id(tree.selection()[0], parent=win)),
+            small=True,
+        ).pack(side="left", padx=(0, 6))
+        self._btn(foot, "Download CSV", export_shown_csv, small=True).pack(side="left")
+        self._btn(foot, "Close", win.destroy, small=True).pack(side="right", padx=(6, 0))
+        self._btn(foot, "Delete Entry", del_sel, danger=True, small=True).pack(side="right")
+
+        self._register_window_refresher(win, refresh_all_exp)
+        refresh_all_exp()
+
+    # ------------------------------------------------------------------
+    # Shared Sorting, Instrument Formatting & Receipt Viewer Helpers
+    # ------------------------------------------------------------------
+    def _update_sort_headings(
+        self, tree: ttk.Treeview, labels: dict[str, str], active_col: str, descending: bool
+    ) -> None:
+        arrow = " ▼" if descending else " ▲"
+        for cid, base_lbl in labels.items():
+            tree.heading(cid, text=f"{base_lbl}{arrow}" if cid == active_col else base_lbl)
+
+    def _toggle_sort_state(self, current: tuple[str, bool], col: str) -> tuple[str, bool]:
+        cur_col, cur_desc = current
+        if cur_col == col:
+            return (col, not cur_desc)
+        return (col, col in ("date", "amount"))
+
+    def _format_payment_instrument(
+        self, tx: dict[str, Any], card_map: dict[str, str], bank_map: dict[str, str]
+    ) -> str:
+        pm = str(tx.get("paymentMethod", "")).lower()
+        chk = str(tx.get("checkNumber", "")).strip()
+        if pm == "cash":
+            return "Paid Cash"
+        if pm == "debit":
+            bname = bank_map.get(tx.get("bankId") or "", "")
+            return f"Debit ({bname})" if bname else "Debit Card"
+        if pm == "check":
+            bname = bank_map.get(tx.get("bankId") or "", "")
+            chk_part = f"Check #{chk}" if chk else "Check"
+            return f"{chk_part} ({bname})" if bname else chk_part
+        if pm == "ach":
+            bname = bank_map.get(tx.get("bankId") or "", "")
+            return f"ACH ({bname})" if bname else "ACH"
+        if pm == "wire":
+            bname = bank_map.get(tx.get("bankId") or "", "")
+            return f"Wire ({bname})" if bname else "Wire"
+        if pm == "credit":
+            cname = card_map.get(tx.get("creditCardId") or "", "")
+            return f"Credit ({cname})" if cname else "Credit Card"
+        if pm == "card":
+            cname = card_map.get(tx.get("creditCardId") or "", "") or bank_map.get(tx.get("bankId") or "", "")
+            return f"Card ({cname})" if cname else "Credit Card"
+        if tx.get("creditCardId"):
+            return card_map.get(tx["creditCardId"], "Credit Card")
+        if tx.get("bankId"):
+            return bank_map.get(tx["bankId"], "Bank")
+        return "Checking / Cash"
+
+    def _open_receipt_viewer_for_tx_id(self, tx_id: str, parent: tk.Misc | None = None) -> None:
+        tx = next((t for t in self.data["transactions"] if t["id"] == tx_id), None)
+        if not tx or not tx.get("receiptId"):
+            self._info("No Receipt Photo", "The selected entry does not have an attached receipt photo.", parent=parent)
+            return
+        rcpt = next((r for r in self.data.get("receipts", []) if r["id"] == tx["receiptId"]), None)
+        if not rcpt:
+            self._info("Missing Receipt", "Receipt photo was not found in this local vault.", parent=parent)
+            return
+
+        win, outer = self._create_themed_dialog(
+            f"Local Receipt Photo — {tx['merchant']}", 580, 660, resizable=True, parent=parent
+        )
+        data_url = rcpt.get("dataUrl", "")
+        if "," in data_url:
+            raw = base64.b64decode(data_url.split(",", 1)[1])
+            img = Image.open(io.BytesIO(raw))
+            img.thumbnail((520, 400), Image.Resampling.LANCZOS)
+            photo = ImageTk.PhotoImage(img)
+            self._photo_refs.append(photo)
+            tk.Label(outer, image=photo, bg=BG).pack(padx=10, pady=10)
+
+        tk.Label(outer, text="Text Read From Receipt Photo:", bg=SURFACE, fg=MUTED, font=self._font(-1)).pack(
+            anchor="w", padx=10
+        )
+        txt = tk.Text(outer, height=9, bg=BG, fg=FG, relief="flat", font=self._font(-1))
+        txt.insert("1.0", rcpt.get("ocrText", "(No text stored)"))
+        txt.config(state="disabled")
+        txt.pack(fill="both", expand=True, padx=10, pady=(4, 8))
+
+        def delete_receipt_photo() -> None:
+            if not self._ask_yesno(
+                "Delete Receipt Photo",
+                f"Remove the attached receipt photo from '{tx['merchant']}'?",
+                warning=True,
+                parent=win,
+            ):
+                return
+            now = now_ms()
+            rcpt["deletedAt"] = now
+            rcpt["updatedAt"] = now
+            tx["receiptId"] = None
+            tx["updatedAt"] = now
+            win.destroy()
+            self.persist(f"Deleted receipt photo from '{tx['merchant']}'.")
+
+        v_foot = tk.Frame(outer, bg=SURFACE)
+        v_foot.pack(fill="x", padx=10, pady=(0, 10))
+        self._btn(v_foot, "Delete Receipt Photo", delete_receipt_photo, danger=True, small=True).pack(side="left")
+        self._btn(v_foot, "Close", win.destroy, small=True).pack(side="right")
+
+    # ------------------------------------------------------------------
+    # ACTION 2A: EXPENSES (Date, To, Type, Amount, Payment Method, Scan/Upload Receipt)
+    # ------------------------------------------------------------------
+    def open_enter_expense_dialog(
+        self,
+        existing: dict[str, Any] | None = None,
+        existing_recurring: dict[str, Any] | None = None,
+        default_repeat_monthly: bool = False,
+        default_mode: str = "regular",
+        default_cat_id: str | None = None,
+        parent: tk.Misc | None = None,
+    ) -> None:
+        sym_clean = self._sym().strip() or "$"
+        is_edit_rec = existing_recurring is not None
+        dlg_title = (
+            "Edit Auto-Monthly Regular Expense"
+            if is_edit_rec
+            else ("Edit Expense" if existing else "Enter Expense")
+        )
+        win, outer = self._create_themed_dialog(dlg_title, 720, 695, parent=parent)
+        body = tk.Frame(outer, bg=SURFACE)
+        body.pack(fill="both", expand=True, padx=16, pady=12)
+
+        src_obj = existing_recurring if is_edit_rec else existing
+
+        # Determine initial mode: Regular Expense (default) vs Fixed / Recurring Expense
+        init_is_fixed = (not is_edit_rec) and (default_mode == "fixed")
+        if not is_edit_rec and existing and existing.get("categoryId"):
+            ex_cat = next(
+                (c for c in self.data.get("categories", []) if c["id"] == existing["categoryId"] and not c.get("deletedAt")),
+                None,
+            )
+            if ex_cat and ex_cat.get("isFixedCost"):
+                init_is_fixed = True
+
+        # Find any active linked recurring regular expense rule when editing a transaction
+        linked_rec: dict[str, Any] | None = existing_recurring
+        if linked_rec is None and existing and existing.get("recurringExpenseId"):
+            linked_rec = next(
+                (
+                    r
+                    for r in self.data.get("recurringExpenses", [])
+                    if r["id"] == existing["recurringExpenseId"] and not r.get("deletedAt")
+                ),
+                None,
+            )
+
+        exp_mode_var = tk.StringVar(value="fixed" if init_is_fixed else "regular")
+        mode_row = tk.Frame(body, bg=SURFACE)
+        mode_row.pack(fill="x", pady=(0, 4))
+        mode_hint_lbl = tk.Label(
+            body, text="", bg=SURFACE, fg=MUTED, font=self._font(-2), anchor="w", justify="left", wraplength=650
+        )
+        mode_hint_lbl.pack(fill="x", pady=(0, 6))
+
+        active_banks = sorted(
+            [b for b in self.data.get("banks", []) if not b.get("deletedAt")],
+            key=lambda b: format_account_label(b).lower(),
+        )
+        active_cards = sorted(
+            [c for c in self.data.get("creditCards", []) if not c.get("deletedAt")],
+            key=lambda c: format_card_label(c).lower(),
+        )
+        bank_id_by_label = {format_account_label(b): b["id"] for b in active_banks}
+        bank_obj_by_id = {b["id"]: b for b in active_banks}
+        card_id_by_label = {format_card_label(c): c["id"] for c in active_cards}
+
+        cash_hand_labels = [
+            format_account_label(b) for b in active_banks if str(b.get("accountType", "")).strip() == "Cash in Hand"
+        ] or ["Cash in Hand (Wallet)"]
+        debit_bank_labels = (
+            [format_account_label(b) for b in active_banks if str(b.get("accountType", "")).strip() == "Debit"]
+            + [format_account_label(b) for b in active_banks if str(b.get("accountType", "")).strip() in ("Checking", "Savings", "Brokerage")]
+        ) or ["Add Debit / Bank Account in Accounts & Cards"]
+        bank_only_labels = [
+            format_account_label(b) for b in active_banks if str(b.get("accountType", "")).strip() in ("Checking", "Savings", "Debit", "CD")
+        ] or list(bank_id_by_label.keys()) or ["Add Bank Account in Accounts & Cards"]
+        all_non_cc_labels = list(bank_id_by_label.keys()) or ["Add Account in Accounts & Cards"]
+        brok_labels = [
+            format_account_label(b) for b in active_banks if str(b.get("accountType", "")).strip() == "Brokerage"
+        ] or ["Add Brokerage Account in Accounts & Cards"]
+        ira_labels = [
+            format_account_label(b) for b in active_banks if str(b.get("accountType", "")).strip() == "IRA"
+        ] or ["Add IRA Account in Accounts & Cards"]
+        credit_card_labels = list(card_id_by_label.keys()) or ["Add Credit Card in Accounts & Cards"]
+        entity_all_labels = (
+            [f"{lbl} [Account]" for lbl in bank_id_by_label.keys()]
+            + [f"{lbl} [Credit Card]" for lbl in card_id_by_label.keys()]
+        ) or ["Add Account or Card in Accounts & Cards"]
+
+        pm_choices = [
+            "Cash in Hand",
+            "Debit Card",
+            "Credit Card",
+            "Bank / Check",
+            "ACH",
+            "Wire",
+            "Brokerage Cash",
+            "IRA Cash",
+        ]
+        pm_to_code = {
+            "Cash in Hand": "cash",
+            "Cash": "cash",
+            "Debit Card": "debit",
+            "Credit Card": "credit",
+            "Bank / Check": "check",
+            "Check": "check",
+            "ACH": "ach",
+            "Wire": "wire",
+            "Brokerage Cash": "brokerage",
+            "IRA Cash": "ira",
+        }
+        code_to_pm = {
+            "cash": "Cash in Hand",
+            "debit": "Debit Card",
+            "credit": "Credit Card",
+            "check": "Bank / Check",
+            "ach": "ACH",
+            "wire": "Wire",
+            "brokerage": "Brokerage Cash",
+            "ira": "IRA Cash",
+        }
+
+        init_code = str(src_obj.get("paymentMethod", "credit")).lower() if src_obj else "credit"
+        if init_code == "card":
+            init_code = "debit" if (src_obj and src_obj.get("bankId") and not src_obj.get("creditCardId")) else "credit"
+        if src_obj and src_obj.get("bankId") and src_obj["bankId"] in bank_obj_by_id:
+            b_atype = str(bank_obj_by_id[src_obj["bankId"]].get("accountType", "")).strip()
+            if init_code not in ("brokerage", "ira", "cash", "check", "ach", "wire", "debit"):
+                if b_atype == "Brokerage":
+                    init_code = "brokerage"
+                elif b_atype == "IRA":
+                    init_code = "ira"
+                elif b_atype == "Cash in Hand":
+                    init_code = "cash"
+        init_pm_label = code_to_pm.get(init_code, "Credit Card")
+
+        init_bank_acct = debit_bank_labels[0]
+        init_credit_card = credit_card_labels[0]
+        init_cash_acct = cash_hand_labels[0]
+        init_brok_acct = brok_labels[0]
+        init_ira_acct = ira_labels[0]
+        init_entity_lbl = entity_all_labels[0]
+        if src_obj:
+            if src_obj.get("bankId"):
+                for lbl, bid in bank_id_by_label.items():
+                    if bid == src_obj["bankId"]:
+                        init_bank_acct = lbl
+                        if lbl in cash_hand_labels:
+                            init_cash_acct = lbl
+                        if lbl in brok_labels:
+                            init_brok_acct = lbl
+                        if lbl in ira_labels:
+                            init_ira_acct = lbl
+                        init_entity_lbl = f"{lbl} [Account]"
+                        break
+            if src_obj.get("creditCardId"):
+                for lbl, cid in card_id_by_label.items():
+                    if cid == src_obj["creditCardId"]:
+                        init_credit_card = lbl
+                        init_entity_lbl = f"{lbl} [Credit Card]"
+                        break
+
+        init_date_val = (
+            str(existing_recurring.get("startDate", today_iso()))
+            if is_edit_rec and existing_recurring is not None
+            else (str(existing.get("date", today_iso())) if existing else today_iso())
+        )
+        date_var = tk.StringVar(value=init_date_val)
+        paid_to_var = tk.StringVar(value=str(src_obj.get("merchant", "")) if src_obj else "")
+        amt_var = tk.StringVar(value=f"{float(src_obj.get('amount', 0.0)):.2f}" if src_obj else "")
+        pm_var = tk.StringVar(value=init_pm_label)
+        entity_sel_var = tk.StringVar(value=init_credit_card)
+        check_num_var = tk.StringVar(value=str(src_obj.get("checkNumber", "")) if src_obj else "")
+
+        init_repeat = bool(
+            (is_edit_rec and existing_recurring and existing_recurring.get("active", True))
+            or (linked_rec is not None and linked_rec.get("active", True))
+            or (not existing and not is_edit_rec and default_repeat_monthly)
+        )
+        try:
+            default_dom = dt.date.fromisoformat(init_date_val).day
+        except ValueError:
+            default_dom = dt.date.today().day
+        init_dom = int(linked_rec.get("dayOfMonth", default_dom)) if linked_rec else default_dom
+        repeat_monthly_var = tk.BooleanVar(value=init_repeat)
+        repeat_day_var = tk.StringVar(value=str(init_dom))
+
+        cat_id_by_label: dict[str, str] = {}
+        cat_label_by_id: dict[str, str] = {}
+        cat_obj_by_label: dict[str, dict[str, Any]] = {}
+        cat_var = tk.StringVar(value="")
+        last_auto_fixed: dict[str, str] = {"name": "", "amt": ""}
+        EMPTY_FIXED_PLACEHOLDER = "(No Fixed Categories Yet — click + Add)"
+
+        receipt_holder: dict[str, Any] = {
+            "dataUrl": None,
+            "ocrText": "",
+            "photoRef": None,
+            "existingReceiptId": existing.get("receiptId") if existing else None,
+        }
+        scan_status_var = tk.StringVar(
+            value="Receipt already attached." if receipt_holder["existingReceiptId"] else "Optional — scan or upload receipt offline."
+        )
+
+        # Exact requested order: PAYMENT METHOD (top), ENTITY / CARD USED (right below it),
+        # then DATE (or FREQUENCY + DUE DAY for Fixed), TO, TYPE (+ Add/Edit/Del), AMOUNT, RECEIPT, REPEAT
+        form = tk.Frame(body, bg=SURFACE)
+        form.pack(fill="x", pady=(2, 4))
+        form.columnconfigure(1, weight=1)
+
+        sync_method_ref: dict[str, Any] = {"fn": None}
+
+        tk.Label(form, text="PAYMENT METHOD:", bg=SURFACE, fg=FG, font=self._font(0, bold=True)).grid(
+            row=0, column=0, sticky="w", pady=5, padx=(0, 12)
+        )
+        pm_drop = self._dropdown(
+            form,
+            pm_var,
+            pm_choices,
+            width=30,
+            on_select=lambda v: callable(sync_method_ref.get("fn")) and sync_method_ref["fn"](v),
+        )
+        pm_drop.grid(row=0, column=1, sticky="ew", pady=5)
+
+        acct_lbl = tk.Label(form, text="ENTITY / CARD USED:", bg=SURFACE, fg=FG, font=self._font(0, bold=True))
+        acct_lbl.grid(row=1, column=0, sticky="w", pady=5, padx=(0, 12))
+        acct_host = tk.Frame(form, bg=SURFACE)
+        acct_host.grid(row=1, column=1, sticky="ew", pady=5)
+        entity_drop = self._dropdown(acct_host, entity_sel_var, credit_card_labels, width=28)
+        entity_drop.pack(side="left", fill="x", expand=True)
+        chk_lbl = tk.Label(acct_host, text="Check #:", bg=SURFACE, fg=MUTED, font=self._font(-1))
+        chk_ent = self._entry(acct_host, check_num_var, width=10)
+
+        date_lbl = tk.Label(form, text="DATE:", bg=SURFACE, fg=FG, font=self._font(0, bold=True))
+        e_date = self._entry(form, date_var, width=28)
+
+        fx_freq_var = tk.StringVar(value="Monthly")
+        fx_due_var = tk.StringVar(value="")
+        fx_log_now_var = tk.BooleanVar(value=True)
+        fx_freq_lbl = tk.Label(form, text="FREQUENCY:", bg=SURFACE, fg=FG, font=self._font(0, bold=True))
+        fx_freq_drop = self._dropdown(form, fx_freq_var, [lbl for _, lbl in FIXED_FREQUENCIES], width=28)
+        fx_due_lbl = tk.Label(form, text="DUE DAY / DATE:", bg=SURFACE, fg=FG, font=self._font(0, bold=True))
+        e_fx_due = self._entry(form, fx_due_var, width=28)
+
+        tk.Label(form, text="TO:", bg=SURFACE, fg=FG, font=self._font(0, bold=True)).grid(
+            row=4, column=0, sticky="w", pady=5, padx=(0, 12)
+        )
+        e_paid = self._entry(form, paid_to_var, width=28)
+        e_paid.grid(row=4, column=1, sticky="ew", pady=5)
+
+        type_lbl = tk.Label(form, text="TYPE:", bg=SURFACE, fg=FG, font=self._font(0, bold=True))
+        type_lbl.grid(row=5, column=0, sticky="w", pady=5, padx=(0, 12))
+        type_ctrl = tk.Frame(form, bg=SURFACE)
+        type_ctrl.grid(row=5, column=1, sticky="ew", pady=5)
+
+        def is_cash_advance_type(lbl: str | None = None) -> bool:
+            s = (lbl if lbl is not None else cat_var.get()).strip().lower()
+            return ("cash advance" in s) or ("withdrawal" in s)
+
+        sub_type_var = tk.StringVar(value=str(existing.get("fixedSubType", "")) if existing else "")
+        sub_type_lbl = tk.Label(form, text="SUB-TYPE:", bg=SURFACE, fg=FG, font=self._font(0, bold=True))
+        sub_type_drop = self._dropdown(form, sub_type_var, [], width=30)
+
+        def refresh_subtype_row() -> None:
+            sub_type_lbl.grid_forget()
+            sub_type_drop.grid_forget()
+            if exp_mode_var.get() != "fixed":
+                return
+            key = cat_var.get().strip().lower()
+            opts = FIXED_SUBTYPE_OPTIONS.get(key)
+            if not opts:
+                return
+            lbl_txt = "MEMBERSHIP TYPE:" if key == "memberships" else "HIRED HELP TYPE:"
+            sub_type_lbl.config(text=lbl_txt)
+            sub_type_drop.set_values(list(opts))
+            if sub_type_var.get() not in opts:
+                cobj = cat_obj_by_label.get(cat_var.get().strip())
+                pref_sub = str(cobj.get("fixedSubType", "")) if cobj else ""
+                sub_type_var.set(pref_sub if pref_sub in opts else opts[0])
+            sub_type_lbl.grid(row=6, column=0, sticky="w", pady=5, padx=(0, 12))
+            sub_type_drop.grid(row=6, column=1, sticky="ew", pady=5)
+
+        def _populate_fixed_fields_from_cat(cobj: dict[str, Any] | None) -> None:
+            if not cobj:
+                return
+            cur_to = paid_to_var.get().strip()
+            pref_payee = str(cobj.get("defaultPayee") or cobj.get("name") or "")
+            if not cur_to or cur_to == last_auto_fixed["name"]:
+                paid_to_var.set(pref_payee)
+                last_auto_fixed["name"] = pref_payee
+            cur_amt = amt_var.get().strip()
+            bud = float(cobj.get("monthlyBudget", 0.0))
+            if bud > 0 and (not cur_amt or cur_amt == last_auto_fixed["amt"]):
+                amt_txt = f"{bud:.2f}"
+                amt_var.set(amt_txt)
+                last_auto_fixed["amt"] = amt_txt
+            elif bud == 0 and cur_amt == last_auto_fixed["amt"] and last_auto_fixed["amt"]:
+                amt_var.set("")
+                last_auto_fixed["amt"] = ""
+            fcode = str(cobj.get("frequency") or "monthly")
+            fx_freq_var.set(FIXED_FREQUENCY_LABEL.get(fcode, "Monthly"))
+            due_txt = str(cobj.get("nextDueDate") or (cobj.get("dueDay") if int(cobj.get("dueDay") or 0) > 0 else ""))
+            fx_due_var.set(due_txt)
+            if not existing:
+                pm_c = str(cobj.get("defaultPaymentMethod") or "").lower()
+                if pm_c in code_to_pm:
+                    pm_var.set(code_to_pm[pm_c])
+                if cobj.get("defaultBankId"):
+                    for lbl, bid in bank_id_by_label.items():
+                        if bid == cobj["defaultBankId"]:
+                            entity_sel_var.set(lbl)
+                            break
+                elif cobj.get("defaultCreditCardId"):
+                    for lbl, cid in card_id_by_label.items():
+                        if cid == cobj["defaultCreditCardId"]:
+                            entity_sel_var.set(lbl)
+                            break
+
+        def on_type_selected(chosen: str) -> None:
+            if exp_mode_var.get() == "fixed":
+                _populate_fixed_fields_from_cat(cat_obj_by_label.get(chosen))
+            else:
+                low_ch = chosen.strip().lower()
+                if "stock purchase" in low_ch and "ira" in low_ch:
+                    pm_var.set("IRA Cash")
+                elif "stock purchase" in low_ch:
+                    pm_var.set("Brokerage Cash")
+            refresh_subtype_row()
+            if callable(sync_method_ref.get("fn")):
+                sync_method_ref["fn"]()
+
+        type_drop = self._dropdown(type_ctrl, cat_var, [], width=22, on_select=on_type_selected)
+        type_drop.pack(side="left", fill="x", expand=True, padx=(0, 6))
+
+        def refresh_type_dropdown(select_name: str | None = None, select_id: str | None = None) -> None:
+            is_fx = exp_mode_var.get() == "fixed"
+            filtered = sorted(
+                [
+                    c
+                    for c in self.data.get("categories", [])
+                    if not c.get("deletedAt")
+                    and c.get("kind", "expense") == "expense"
+                    and bool(c.get("isFixedCost", False)) == is_fx
+                ],
+                key=lambda c: str(c.get("name", "")).lower(),
+            )
+            cat_id_by_label.clear()
+            cat_label_by_id.clear()
+            cat_obj_by_label.clear()
+            for c in filtered:
+                nm = str(c.get("name", "")).strip()
+                if not nm:
+                    continue
+                cat_id_by_label[nm] = c["id"]
+                cat_label_by_id[c["id"]] = nm
+                cat_obj_by_label[nm] = c
+            labels = list(cat_id_by_label.keys())
+            if not labels:
+                labels = [EMPTY_FIXED_PLACEHOLDER] if is_fx else ["Misc"]
+            type_drop.set_values(labels)
+            target_lbl = ""
+            if select_id and select_id in cat_label_by_id:
+                target_lbl = cat_label_by_id[select_id]
+            elif select_name and select_name in labels:
+                target_lbl = select_name
+            elif cat_var.get() in labels:
+                target_lbl = cat_var.get()
+            else:
+                target_lbl = labels[0]
+            cat_var.set(target_lbl)
+
+        def add_type_item() -> None:
+            is_fx = exp_mode_var.get() == "fixed"
+            if is_fx:
+                before_ids = {c["id"] for c in self.data.get("categories", [])}
+
+                def _after_add() -> None:
+                    new_c = next(
+                        (c for c in self.data.get("categories", []) if c["id"] not in before_ids and not c.get("deletedAt")),
+                        None,
+                    )
+                    refresh_type_dropdown(select_id=new_c["id"] if new_c else None)
+                    if new_c:
+                        on_type_selected(str(new_c.get("name", "")))
+
+                self.open_category_dialog(default_fixed=True, parent=win, on_saved=_after_add)
+                return
+
+            new_name = self._ask_string("Add Regular Expense Type", "New regular expense category name:", parent=win)
+            if not new_name or not new_name.strip():
+                return
+            cname = new_name.strip()
+            now = now_ms()
+            cid = generate_id("cat")
+            self.data.setdefault("categories", []).append(
+                {
+                    "id": cid,
+                    "name": cname,
+                    "emoji": "",
+                    "color": ACCENT,
+                    "monthlyBudget": 0.0,
+                    "rollover": False,
+                    "kind": "expense",
+                    "isFixedCost": False,
+                    "updatedAt": now,
+                    "deviceId": self.data["settings"]["deviceId"],
+                }
+            )
+            self.persist(f"Added regular expense type '{cname}'.")
+            refresh_type_dropdown(select_id=cid)
+
+        def edit_type_item() -> None:
+            cur_lbl = cat_var.get().strip()
+            cobj = cat_obj_by_label.get(cur_lbl)
+            if not cobj:
+                self._info("Nothing to Edit", "Click '+ Add' first to create a category.", parent=win)
+                return
+            if exp_mode_var.get() == "fixed":
+                self.open_category_dialog(
+                    existing=cobj,
+                    parent=win,
+                    on_saved=lambda: refresh_type_dropdown(select_id=cobj["id"]),
+                )
+                return
+            new_name = self._ask_string(
+                "Edit Regular Expense Type", "Rename regular expense category:", initial=str(cobj.get("name", "")), parent=win
+            )
+            if not new_name or not new_name.strip():
+                return
+            cobj["name"] = new_name.strip()
+            cobj["updatedAt"] = now_ms()
+            self.persist(f"Renamed expense type to '{cobj['name']}'.")
+            refresh_type_dropdown(select_id=cobj["id"])
+
+        def del_type_item() -> None:
+            cur_lbl = cat_var.get().strip()
+            cobj = cat_obj_by_label.get(cur_lbl)
+            if not cobj:
+                return
+            kind_txt = "Fixed Cost" if exp_mode_var.get() == "fixed" else "Regular Expense"
+            if not self._ask_yesno(
+                f"Delete {kind_txt} Type", f"Delete '{cobj['name']}' from the dropdown?", warning=True, parent=win
+            ):
+                return
+            now = now_ms()
+            cobj["deletedAt"] = now
+            cobj["updatedAt"] = now
+            self.persist(f"Deleted expense type '{cobj['name']}'.")
+            refresh_type_dropdown()
+
+        self._btn(type_ctrl, "+ Add", add_type_item, primary=True, small=True).pack(side="left", padx=(0, 4))
+        self._btn(type_ctrl, "Edit", edit_type_item, small=True).pack(side="left", padx=(0, 4))
+        self._btn(type_ctrl, "Del", del_type_item, danger=True, small=True).pack(side="left")
+
+        btn_reg_mode: OvalButton
+        btn_fix_mode: OvalButton
+
+        save_btn_ref: dict[str, Any] = {"btn": None}
+
+        def set_expense_mode(mode: str, init_cat_id: str | None = None) -> None:
+            exp_mode_var.set(mode)
+            btn_reg_mode.set_role("tab_active" if mode == "regular" else "tab")
+            btn_fix_mode.set_role("tab_active" if mode == "fixed" else "tab")
+            date_lbl.grid_forget()
+            e_date.grid_forget()
+            fx_freq_lbl.grid_forget()
+            fx_freq_drop.grid_forget()
+            fx_due_lbl.grid_forget()
+            e_fx_due.grid_forget()
+            if mode == "fixed":
+                type_lbl.config(text="FIXED TYPE:")
+                fx_freq_lbl.grid(row=2, column=0, sticky="w", pady=5, padx=(0, 12))
+                fx_freq_drop.grid(row=2, column=1, sticky="ew", pady=5)
+                fx_due_lbl.grid(row=3, column=0, sticky="w", pady=5, padx=(0, 12))
+                e_fx_due.grid(row=3, column=1, sticky="ew", pady=5)
+                mode_hint_lbl.config(
+                    text=(
+                        "Fixed / Recurring Expense (Rent, Mortgage, Loans, Phone, Internet, Memberships) — "
+                        "sets your recurring schedule & Projected Budget automatically (no manual re-entry each month)."
+                    )
+                )
+            else:
+                type_lbl.config(text="TYPE:")
+                date_lbl.grid(row=2, column=0, sticky="w", pady=5, padx=(0, 12))
+                e_date.grid(row=2, column=1, sticky="ew", pady=5)
+                mode_hint_lbl.config(
+                    text="Regular Day-to-Day Expense — pick Payment Method & Entity/Card at top, then Date, To, Category & Amount."
+                )
+            refresh_type_dropdown(select_id=init_cat_id)
+            if mode == "fixed":
+                _populate_fixed_fields_from_cat(cat_obj_by_label.get(cat_var.get().strip()))
+            refresh_subtype_row()
+            if save_btn_ref.get("btn") is not None and not is_edit_rec:
+                save_btn_ref["btn"].set_text("Save Fixed Expense" if mode == "fixed" else "Save Expense")
+            if callable(sync_method_ref.get("fn")):
+                sync_method_ref["fn"]()
+
+        btn_reg_mode = self._btn(
+            mode_row, "REGULAR EXPENSE", lambda: set_expense_mode("regular"), role="tab_active", small=True
+        )
+        btn_fix_mode = self._btn(
+            mode_row, "FIXED / RECURRING EXPENSE", lambda: set_expense_mode("fixed"), role="tab", small=True
+        )
+        btn_reg_mode.pack(side="left", padx=(0, 8))
+        if not is_edit_rec:
+            btn_fix_mode.pack(side="left")
+        init_sel_cid = (src_obj.get("categoryId") if src_obj else None) or default_cat_id
+        set_expense_mode("fixed" if init_is_fixed else "regular", init_cat_id=init_sel_cid)
+        self._expense_mode_setter = set_expense_mode
+        self._expense_type_drop = type_drop
+        self._expense_subtype_drop = sub_type_drop
+
+        tk.Label(form, text=f"AMOUNT ({sym_clean}):", bg=SURFACE, fg=FG, font=self._font(0, bold=True)).grid(
+            row=7, column=0, sticky="w", pady=5, padx=(0, 12)
+        )
+        e_amt = self._entry(form, amt_var, width=28)
+        e_amt.grid(row=7, column=1, sticky="ew", pady=5)
+
+        def sync_method_fields(_chosen: str | None = None) -> None:
+            mode = pm_to_code.get(pm_var.get().strip(), "credit")
+            chk_lbl.pack_forget()
+            chk_ent.pack_forget()
+            entity_drop.pack_configure(padx=(0, 0))
+            if is_cash_advance_type():
+                acct_lbl.config(text="ENTITY / CARD USED:")
+                vals = entity_all_labels
+                pref = init_entity_lbl
+            elif mode == "credit":
+                acct_lbl.config(text="ENTITY / CARD USED:")
+                vals = credit_card_labels
+                pref = init_credit_card
+            elif mode == "cash":
+                acct_lbl.config(text="ENTITY / CARD USED:")
+                vals = cash_hand_labels
+                pref = init_cash_acct
+            elif mode == "brokerage":
+                acct_lbl.config(text="ENTITY / CARD USED:")
+                vals = brok_labels
+                pref = init_brok_acct
+            elif mode == "ira":
+                acct_lbl.config(text="ENTITY / CARD USED:")
+                vals = ira_labels
+                pref = init_ira_acct
+            elif mode == "check":
+                acct_lbl.config(text="ENTITY / CARD USED:")
+                vals = bank_only_labels
+                pref = init_bank_acct if init_bank_acct in vals else vals[0]
+                entity_drop.pack_configure(padx=(0, 10))
+                chk_lbl.pack(side="left", padx=(0, 6))
+                chk_ent.pack(side="left")
+            elif mode == "debit":
+                acct_lbl.config(text="ENTITY / CARD USED:")
+                vals = debit_bank_labels
+                pref = init_bank_acct if init_bank_acct in vals else vals[0]
+            else:  # ach / wire
+                acct_lbl.config(text="ENTITY / CARD USED:")
+                vals = all_non_cc_labels
+                pref = init_bank_acct if init_bank_acct in vals else vals[0]
+
+            entity_drop.set_values(vals)
+            if entity_sel_var.get() not in vals:
+                entity_sel_var.set(pref if pref in vals else vals[0])
+
+        sync_method_ref["fn"] = sync_method_fields
+        self._expense_pm_var = pm_var
+        self._expense_entity_var = entity_sel_var
+        self._expense_entity_drop = entity_drop
+
+        tk.Label(form, text="RECEIPT:", bg=SURFACE, fg=FG, font=self._font(0, bold=True)).grid(
+            row=8, column=0, sticky="w", pady=5, padx=(0, 12)
+        )
+        rcpt_ctrl = tk.Frame(form, bg=SURFACE)
+        rcpt_ctrl.grid(row=8, column=1, sticky="ew", pady=5)
+
+        rcpt_preview_card = self._card(body, bg=BG, border_color=CTRL_BORDER, parent_bg=SURFACE)
+        rp_inner = tk.Frame(rcpt_preview_card.body, bg=BG)
+        rp_inner.pack(fill="both", expand=True, padx=4, pady=2)
+        rcpt_thumb_lbl = tk.Label(rp_inner, bg=SURFACE2, fg=MUTED, text="", width=14)
+        rcpt_thumb_lbl.pack(side="left", padx=(0, 8), pady=2)
+        rcpt_ocr_txt = tk.Text(
+            rp_inner, height=4, bg=SURFACE2, fg=FG, relief="flat", bd=0, highlightthickness=0, wrap="word", font=self._font(-1)
+        )
+        rcpt_ocr_txt.pack(side="left", fill="both", expand=True, pady=2)
+
+        def _set_scan_text(txt: str) -> None:
+            rcpt_ocr_txt.config(state="normal")
+            rcpt_ocr_txt.delete("1.0", tk.END)
+            rcpt_ocr_txt.insert("1.0", txt)
+            rcpt_ocr_txt.config(state="disabled")
+
+        def open_camera_app() -> None:
+            try:
+                if hasattr(os, "startfile"):
+                    os.startfile("microsoft.windows.camera:")  # type: ignore[attr-defined]
+                    scan_status_var.set("Camera opened — snap receipt, then click SCAN / UPLOAD RECEIPT.")
+            except Exception as exc:
+                self._error("Cannot Open Camera", str(exc), parent=win)
+
+        def do_scan_receipt() -> None:
+            saved_dir = str(self.data.get("settings", {}).get("lastReceiptFolder", "") or "").strip()
+            init_dir = Path(saved_dir) if (saved_dir and Path(saved_dir).exists()) else Path("C:\\")
+            fpath = filedialog.askopenfilename(
+                parent=win,
+                initialdir=str(init_dir) if init_dir.exists() else str(Path.home()),
+                title="Scan / Upload Receipt Photo (100% Local Offline OCR)",
+                filetypes=[("Receipt Image Files", "*.jpg *.jpeg *.png *.bmp *.webp *.tif *.tiff"), ("All Files", "*.*")],
+            )
+            if not fpath:
+                return
+            self.data.setdefault("settings", {})["lastReceiptFolder"] = str(Path(fpath).parent)
+            save_vault(self.data, self.vault_path)
+            scan_status_var.set(f"Scanning {Path(fpath).name} locally...")
+            if not rcpt_preview_card.winfo_ismapped():
+                rcpt_preview_card.pack(fill="x", pady=(2, 8), before=btn_row)
+            _set_scan_text("Reading receipt text offline on your computer...")
+            win.update_idletasks()
+            try:
+                with Image.open(fpath) as raw_im:
+                    thumb = raw_im.copy().convert("RGB")
+                    thumb.thumbnail((105, 90), Image.Resampling.LANCZOS)
+                    photo = ImageTk.PhotoImage(thumb)
+                    receipt_holder["photoRef"] = photo
+                    rcpt_thumb_lbl.config(image=photo, text="", width=0)
+
+                res = scan_receipt_offline(Path(fpath))
+                receipt_holder["dataUrl"] = res["thumbnailDataUrl"]
+                receipt_holder["ocrText"] = res["rawText"]
+                raw_found = (res.get("rawText") or "").strip()
+                _set_scan_text(
+                    raw_found if raw_found else "(Photo attached — text too faint to read automatically; confirm fields above.)"
+                )
+                if res["merchant"] and not paid_to_var.get().strip():
+                    paid_to_var.set(res["merchant"])
+                    cid = match_category_by_rules(
+                        res["merchant"], self.data["rules"], self.data["categories"], "expense"
+                    )
+                    if cid in cat_label_by_id:
+                        cat_var.set(cat_label_by_id[cid])
+                if res["total"] is not None and not amt_var.get().strip():
+                    amt_var.set(f"{res['total']:.2f}")
+                if res["date"]:
+                    date_var.set(res["date"])
+                scan_status_var.set(f"✓ Attached ({Path(fpath).name})")
+                if not del_rcpt_btn.winfo_ismapped():
+                    del_rcpt_btn.pack(side="left", padx=(0, 8), after=cam_btn)
+            except Exception as exc:
+                _set_scan_text(f"Scan error: {exc}")
+                scan_status_var.set(f"Could not scan automatically: {exc}")
+                if not del_rcpt_btn.winfo_ismapped():
+                    del_rcpt_btn.pack(side="left", padx=(0, 8), after=cam_btn)
+
+        def do_delete_receipt() -> None:
+            receipt_holder["dataUrl"] = None
+            receipt_holder["ocrText"] = ""
+            receipt_holder["photoRef"] = None
+            receipt_holder["existingReceiptId"] = None
+            rcpt_thumb_lbl.config(image="", text="", width=14)
+            _set_scan_text("")
+            if rcpt_preview_card.winfo_ismapped():
+                rcpt_preview_card.pack_forget()
+            if del_rcpt_btn.winfo_ismapped():
+                del_rcpt_btn.pack_forget()
+            scan_status_var.set("Receipt deleted — click SCAN / UPLOAD RECEIPT to attach another.")
+
+        self._btn(rcpt_ctrl, "SCAN / UPLOAD RECEIPT", do_scan_receipt, primary=True, small=True).pack(
+            side="left", padx=(0, 6)
+        )
+        cam_btn = self._btn(rcpt_ctrl, "Open Camera", open_camera_app, small=True)
+        cam_btn.pack(side="left", padx=(0, 6))
+        del_rcpt_btn = self._btn(rcpt_ctrl, "Delete Receipt", do_delete_receipt, danger=True, small=True)
+        if receipt_holder["existingReceiptId"]:
+            del_rcpt_btn.pack(side="left", padx=(0, 8))
+        tk.Label(
+            rcpt_ctrl, textvariable=scan_status_var, bg=SURFACE, fg=ACCENT, font=self._font(-2), anchor="w"
+        ).pack(side="left", fill="x", expand=True)
+
+        # Row 9 (Regular Expense mode): Auto-Monthly Repeat without moving to Fixed/Recurring Expenses
+        # Row 9 (Fixed/Recurring mode): Optional "Also log payment for this month" toggle + payment date
+        repeat_lbl = tk.Label(form, text="REPEAT:", bg=SURFACE, fg=FG, font=self._font(0, bold=True))
+        repeat_ctrl = tk.Frame(form, bg=SURFACE)
+        repeat_day_lbl = tk.Label(repeat_ctrl, text="Day (1–31):", bg=SURFACE, fg=MUTED, font=self._font(-1))
+        repeat_day_ent = self._entry(repeat_ctrl, repeat_day_var, width=5)
+        repeat_day_state = {"manual": bool(linked_rec is not None)}
+        repeat_day_ent.bind_entry("<KeyRelease>", lambda _e: repeat_day_state.__setitem__("manual", True))
+
+        fx_log_lbl = tk.Label(form, text="THIS MONTH:", bg=SURFACE, fg=FG, font=self._font(0, bold=True))
+        fx_log_ctrl = tk.Frame(form, bg=SURFACE)
+        fx_pay_date_lbl = tk.Label(fx_log_ctrl, text="Date:", bg=SURFACE, fg=MUTED, font=self._font(-1))
+        fx_pay_date_ent = self._entry(fx_log_ctrl, date_var, width=12)
+
+        def sync_repeat_row() -> None:
+            repeat_lbl.grid_forget()
+            repeat_ctrl.grid_forget()
+            repeat_day_lbl.pack_forget()
+            repeat_day_ent.pack_forget()
+            fx_log_lbl.grid_forget()
+            fx_log_ctrl.grid_forget()
+            fx_pay_date_lbl.pack_forget()
+            fx_pay_date_ent.pack_forget()
+            if exp_mode_var.get() == "fixed":
+                if existing is None:
+                    fx_log_lbl.grid(row=9, column=0, sticky="w", pady=5, padx=(0, 12))
+                    fx_log_ctrl.grid(row=9, column=1, sticky="ew", pady=5)
+                    if fx_log_now_var.get():
+                        fx_pay_date_lbl.pack(side="left", padx=(8, 4))
+                        fx_pay_date_ent.pack(side="left")
+                return
+            repeat_lbl.grid(row=9, column=0, sticky="w", pady=5, padx=(0, 12))
+            repeat_ctrl.grid(row=9, column=1, sticky="ew", pady=5)
+            if repeat_monthly_var.get():
+                if not repeat_day_state["manual"] or not repeat_day_var.get().strip():
+                    try:
+                        repeat_day_var.set(str(dt.date.fromisoformat(date_var.get().strip()).day))
+                    except ValueError:
+                        repeat_day_var.set(str(dt.date.today().day))
+                repeat_day_lbl.pack(side="left", padx=(8, 4))
+                repeat_day_ent.pack(side="left")
+
+        tk.Checkbutton(
+            repeat_ctrl,
+            text="Repeat Monthly (auto-adds under Regular Expenses; NOT in Fixed/Recurring)",
+            variable=repeat_monthly_var,
+            command=sync_repeat_row,
+            bg=SURFACE,
+            fg=FG,
+            selectcolor=BG,
+            activebackground=SURFACE,
+            activeforeground=FG,
+            font=self._font(-2),
+        ).pack(side="left")
+
+        tk.Checkbutton(
+            fx_log_ctrl,
+            text="Also log payment for this month",
+            variable=fx_log_now_var,
+            command=sync_repeat_row,
+            bg=SURFACE,
+            fg=FG,
+            selectcolor=BG,
+            activebackground=SURFACE,
+            activeforeground=FG,
+            font=self._font(-2),
+        ).pack(side="left")
+
+        _orig_sync_method = sync_method_ref["fn"]
+
+        def _sync_method_and_repeat(_chosen: str | None = None) -> None:
+            if callable(_orig_sync_method):
+                _orig_sync_method(_chosen)
+            sync_repeat_row()
+
+        sync_method_ref["fn"] = _sync_method_and_repeat
+        self._expense_repeat_var = repeat_monthly_var
+        self._expense_repeat_day_var = repeat_day_var
+
+        tk.Label(
+            body,
+            text=(
+                "Saved to Interim Expenses with payment method & receipt. When your Bank, Brokerage, or Credit Card "
+                "statement is downloaded, matching entries verify automatically ✓."
+            ),
+            bg=SURFACE,
+            fg=MUTED,
+            wraplength=610,
+            justify="left",
+            font=self._font(-2),
+        ).pack(anchor="w", pady=(6, 4))
+
+        def save_expense(_e: Any = None) -> None:
+            d_str = date_var.get().strip() or today_iso()
+            try:
+                dt.date.fromisoformat(d_str)
+            except ValueError:
+                self._error("Invalid Date", "Please enter DATE in YYYY-MM-DD format.", parent=win)
+                return
+            payee = paid_to_var.get().strip()
+            if not payee:
+                self._error("Missing Payee", "Please enter who this expense was paid TO.", parent=win)
+                return
+            try:
+                amt = round_money(
+                    float(amt_var.get().replace("$", "").replace("€", "").replace("£", "").replace(",", "").strip())
+                )
+                if amt <= 0:
+                    raise ValueError
+            except ValueError:
+                self._error("Invalid Amount", "Please enter a valid AMOUNT greater than 0.", parent=win)
+                return
+
+            chosen_pm = pm_var.get().strip()
+            mode = pm_to_code.get(chosen_pm, "credit")
+            chosen_ent = entity_sel_var.get().strip()
+            bank_id = ""
+            card_id = ""
+            chk_num = ""
+            if is_cash_advance_type():
+                if chosen_ent.endswith(" [Credit Card]"):
+                    clbl = chosen_ent[: -len(" [Credit Card]")]
+                    card_id = card_id_by_label.get(clbl, "")
+                    mode = "credit"
+                    pm_label = f"Cash Advance ({clbl})"
+                elif chosen_ent.endswith(" [Account]"):
+                    blbl = chosen_ent[: -len(" [Account]")]
+                    bank_id = bank_id_by_label.get(blbl, "")
+                    if mode == "cash":
+                        mode = "debit"
+                    pm_label = f"Cash Withdrawal ({blbl})"
+                else:
+                    pm_label = "Cash Advance / Withdrawal"
+            elif mode == "cash":
+                bank_id = bank_id_by_label.get(chosen_ent, "")
+                pm_label = "Paid Cash in Hand"
+            elif mode == "debit":
+                bank_id = bank_id_by_label.get(chosen_ent, "")
+                pm_label = "Paid Debit Card"
+            elif mode == "check":
+                bank_id = bank_id_by_label.get(chosen_ent, "")
+                chk_num = check_num_var.get().strip()
+                pm_label = f"Paid Check #{chk_num}" if chk_num else "Paid Bank / Check"
+            elif mode == "ach":
+                bank_id = bank_id_by_label.get(chosen_ent, "")
+                pm_label = "Paid ACH"
+            elif mode == "wire":
+                bank_id = bank_id_by_label.get(chosen_ent, "")
+                pm_label = "Paid Wire"
+            elif mode == "brokerage":
+                bank_id = bank_id_by_label.get(chosen_ent, "")
+                pm_label = "Paid Brokerage Cash"
+            elif mode == "ira":
+                bank_id = bank_id_by_label.get(chosen_ent, "")
+                pm_label = "Paid IRA Cash"
+            else:
+                card_id = card_id_by_label.get(chosen_ent, "")
+                pm_label = "Paid Credit Card"
+
+            now = now_ms()
+            dev_id = self.data["settings"]["deviceId"]
+            chosen_cat_lbl = cat_var.get().strip()
+            if exp_mode_var.get() == "fixed" and chosen_cat_lbl not in cat_id_by_label:
+                self._error(
+                    "Select a Fixed Cost Category",
+                    "No Fixed Cost category is selected. Click '+ Add' next to FIXED TYPE to create one first.",
+                    parent=win,
+                )
+                return
+            cat_id = cat_id_by_label.get(chosen_cat_lbl, "cat_other")
+
+            receipt_id = receipt_holder["existingReceiptId"]
+            if receipt_holder["dataUrl"]:
+                receipt_id = generate_id("rcpt")
+                self.data.setdefault("receipts", []).insert(
+                    0,
+                    {
+                        "id": receipt_id,
+                        "dataUrl": receipt_holder["dataUrl"],
+                        "ocrText": receipt_holder["ocrText"],
+                        "createdAt": now,
+                        "updatedAt": now,
+                        "deviceId": dev_id,
+                    },
+                )
+
+            chosen_sub = (
+                sub_type_var.get().strip()
+                if (exp_mode_var.get() == "fixed" and chosen_cat_lbl.lower() in FIXED_SUBTYPE_OPTIONS)
+                else ""
+            )
+            full_note = f"{pm_label} · {chosen_cat_lbl} ({chosen_sub})" if chosen_sub else pm_label
+
+            is_reg_repeat = (exp_mode_var.get() == "regular") and bool(repeat_monthly_var.get())
+            rec_dom = dt.date.fromisoformat(d_str).day
+            if is_reg_repeat:
+                raw_dom = repeat_day_var.get().strip()
+                if raw_dom:
+                    try:
+                        rec_dom = int(raw_dom)
+                        if rec_dom < 1 or rec_dom > 31:
+                            raise ValueError
+                    except ValueError:
+                        self._error("Invalid Day of Month", "Enter a repeat day between 1 and 31.", parent=win)
+                        return
+
+            payload = {
+                "date": d_str,
+                "merchant": payee,
+                "amount": amt,
+                "type": "expense",
+                "categoryId": cat_id,
+                "fixedSubType": chosen_sub,
+                "creditCardId": card_id,
+                "bankId": bank_id,
+                "paymentMethod": mode,
+                "paymentLabel": pm_label,
+                "checkNumber": chk_num,
+                "receiptId": receipt_id,
+                "updatedAt": now,
+                "deviceId": dev_id,
+            }
+
+            if is_edit_rec and existing_recurring is not None:
+                existing_recurring.update(
+                    {
+                        "merchant": payee,
+                        "amount": amt,
+                        "categoryId": cat_id,
+                        "creditCardId": card_id,
+                        "bankId": bank_id,
+                        "paymentMethod": mode,
+                        "paymentLabel": pm_label,
+                        "checkNumber": chk_num,
+                        "dayOfMonth": rec_dom,
+                        "startDate": d_str,
+                        "active": bool(repeat_monthly_var.get()),
+                        "updatedAt": now,
+                        "deviceId": dev_id,
+                    }
+                )
+                extra_added = materialize_recurring_expenses(self.data)
+                st_word = f"repeats monthly on day {rec_dom}" if existing_recurring["active"] else "paused"
+                msg = f"Updated Auto-Monthly Regular Expense: {payee} ({format_money(amt, self._sym())} · {st_word})."
+                if extra_added:
+                    msg += f" (+{extra_added} due)"
+            elif exp_mode_var.get() == "fixed" and existing is None:
+                # Save Fixed / Recurring Expense schedule directly onto the Fixed Cost category + auto-recurring rule
+                fx_freq_code = FIXED_FREQUENCY_CODE.get(fx_freq_var.get().strip(), "monthly")
+                fx_freq_lbl = FIXED_FREQUENCY_LABEL.get(fx_freq_code, "Monthly")
+                fx_due_day = 0
+                fx_next_due = ""
+                raw_fx_due = fx_due_var.get().strip()
+                if raw_fx_due:
+                    if "-" in raw_fx_due:
+                        try:
+                            pd_due = dt.date.fromisoformat(raw_fx_due)
+                            fx_next_due = pd_due.isoformat()
+                            fx_due_day = pd_due.day
+                        except ValueError:
+                            self._error(
+                                "Invalid Due Date",
+                                "Enter DUE DAY as 1–31 or a full date (YYYY-MM-DD).",
+                                parent=win,
+                            )
+                            return
+                    else:
+                        try:
+                            fx_due_day = int(raw_fx_due)
+                            if fx_due_day < 1 or fx_due_day > 31:
+                                raise ValueError
+                        except ValueError:
+                            self._error(
+                                "Invalid Due Day",
+                                "Enter DUE DAY as 1–31 or a full date (YYYY-MM-DD).",
+                                parent=win,
+                            )
+                            return
+                else:
+                    fx_due_day = dt.date.fromisoformat(d_str).day
+
+                cat_obj = cat_obj_by_label.get(chosen_cat_lbl)
+                if cat_obj is not None:
+                    cat_obj["monthlyBudget"] = amt
+                    cat_obj["frequency"] = fx_freq_code
+                    cat_obj["dueDay"] = fx_due_day
+                    cat_obj["nextDueDate"] = fx_next_due
+                    cat_obj["defaultPayee"] = payee
+                    cat_obj["defaultPaymentMethod"] = mode
+                    cat_obj["defaultBankId"] = bank_id
+                    cat_obj["defaultCreditCardId"] = card_id
+                    if chosen_sub:
+                        cat_obj["fixedSubType"] = chosen_sub
+                    cat_obj["updatedAt"] = now
+                    cat_obj["deviceId"] = dev_id
+
+                # Upsert linked auto-recurring rule so future periods post automatically
+                fx_rec = next(
+                    (
+                        r
+                        for r in self.data.get("recurringExpenses", [])
+                        if not r.get("deletedAt") and r.get("isFixedCategory") and r.get("categoryId") == cat_id
+                    ),
+                    None,
+                )
+                fx_start_iso = fx_next_due or d_str
+                fx_rec_payload = {
+                    "merchant": payee,
+                    "amount": amt,
+                    "categoryId": cat_id,
+                    "fixedSubType": chosen_sub,
+                    "creditCardId": card_id,
+                    "bankId": bank_id,
+                    "paymentMethod": mode,
+                    "paymentLabel": pm_label,
+                    "checkNumber": chk_num,
+                    "frequency": fx_freq_code,
+                    "dayOfMonth": fx_due_day,
+                    "startDate": fx_start_iso,
+                    "isFixedCategory": True,
+                    "active": True,
+                    "updatedAt": now,
+                    "deviceId": dev_id,
+                }
+                if fx_rec is not None:
+                    fx_rec.update(fx_rec_payload)
+                    fx_rec_id = fx_rec["id"]
+                else:
+                    fx_rec_id = generate_id("rec")
+                    fx_rec_payload["id"] = fx_rec_id
+                    self.data.setdefault("recurringExpenses", []).append(fx_rec_payload)
+
+                if fx_log_now_var.get():
+                    period_key = d_str[:7] if fx_freq_code == "monthly" else d_str
+                    payload.update(
+                        {
+                            "id": generate_id("tx"),
+                            "verificationStatus": "interim",
+                            "paidByMemberId": "member_primary",
+                            "splitMode": "personal",
+                            "note": f"{full_note} · Fixed ({fx_freq_lbl})",
+                            "tripTag": str(self.data["settings"].get("activeTripTag", "")).strip(),
+                            "recurringExpenseId": fx_rec_id,
+                            "recurringMonth": period_key,
+                        }
+                    )
+                    self.data["transactions"].insert(0, payload)
+                    msg = (
+                        f"Saved Fixed Expense '{chosen_cat_lbl}' ({payee} · {format_money(amt, self._sym())} "
+                        f"{fx_freq_lbl}, due day {fx_due_day}) & logged this month's payment."
+                    )
+                else:
+                    msg = (
+                        f"Saved Fixed Expense '{chosen_cat_lbl}' ({payee} · {format_money(amt, self._sym())} "
+                        f"{fx_freq_lbl}, due day {fx_due_day}) — Budget Sheet & Upcoming schedule updated."
+                    )
+            else:
+                rec_id_link = str(existing.get("recurringExpenseId") or "") if existing else ""
+                if is_reg_repeat:
+                    rec_payload = {
+                        "merchant": payee,
+                        "amount": amt,
+                        "categoryId": cat_id,
+                        "creditCardId": card_id,
+                        "bankId": bank_id,
+                        "paymentMethod": mode,
+                        "paymentLabel": pm_label,
+                        "checkNumber": chk_num,
+                        "dayOfMonth": rec_dom,
+                        "startDate": d_str,
+                        "active": True,
+                        "updatedAt": now,
+                        "deviceId": dev_id,
+                    }
+                    if linked_rec is not None:
+                        linked_rec.update(rec_payload)
+                        rec_id_link = linked_rec["id"]
+                    else:
+                        rec_id_link = generate_id("rec")
+                        rec_payload["id"] = rec_id_link
+                        self.data.setdefault("recurringExpenses", []).append(rec_payload)
+                    payload["recurringExpenseId"] = rec_id_link
+                    payload["recurringMonth"] = d_str[:7]
+                elif linked_rec is not None:
+                    # User unchecked Repeat Monthly while editing a recurring transaction -> stop future auto-adds
+                    linked_rec["deletedAt"] = now
+                    linked_rec["active"] = False
+                    linked_rec["updatedAt"] = now
+                    linked_rec["deviceId"] = dev_id
+
+                if existing is not None:
+                    existing.update(payload)
+                    msg = f"Updated expense: {payee} ({format_money(amt, self._sym())})."
+                else:
+                    payload.update(
+                        {
+                            "id": generate_id("tx"),
+                            "verificationStatus": "interim",
+                            "paidByMemberId": "member_primary",
+                            "splitMode": "personal",
+                            "note": f"{full_note} · Auto-Monthly" if is_reg_repeat else full_note,
+                            "tripTag": str(self.data["settings"].get("activeTripTag", "")).strip(),
+                        }
+                    )
+                    self.data["transactions"].insert(0, payload)
+                    msg = f"Entered Interim Expense: {payee} ({format_money(amt, self._sym())} · {pm_label})."
+
+                if is_reg_repeat:
+                    backfilled = materialize_recurring_expenses(self.data)
+                    msg = (
+                        f"Saved Auto-Monthly Regular Expense: {payee} ({format_money(amt, self._sym())}, "
+                        f"repeats monthly on day {rec_dom}; stays in Regular Expenses)."
+                    )
+                    if backfilled:
+                        msg += f" (+{backfilled} additional month(s) posted)"
+
+            win.destroy()
+            self.persist(msg)
+
+        def jump_interim() -> None:
+            win.destroy()
+            self.open_interim_expenses_window()
+
+        def jump_recurring_list() -> None:
+            win.destroy()
+            self.open_recurring_expenses_window()
+
+        def jump_fixed_list() -> None:
+            win.destroy()
+            self.open_view_budgets_dialog()
+
+        btn_row = tk.Frame(body, bg=SURFACE)
+        btn_row.pack(fill="x", side="bottom", pady=(10, 0))
+        self._btn(btn_row, "Cancel", win.destroy, small=True).pack(side="left")
+        if existing is None and not is_edit_rec:
+            self._btn(btn_row, "Interim List...", jump_interim, small=True).pack(side="left", padx=(8, 0))
+            self._btn(btn_row, "Recurring List...", jump_recurring_list, small=True).pack(side="left", padx=(6, 0))
+            self._btn(btn_row, "Fixed List...", jump_fixed_list, small=True).pack(side="left", padx=(6, 0))
+        save_btn = self._btn(
+            btn_row,
+            "Save Schedule" if is_edit_rec else ("Save Fixed Expense" if exp_mode_var.get() == "fixed" else "Save Expense"),
+            save_expense,
+            primary=True,
+            small=True,
+        )
+        save_btn.pack(side="right")
+        save_btn_ref["btn"] = save_btn
+
+        e_date.bind_entry("<Return>", save_expense)
+        e_fx_due.bind_entry("<Return>", save_expense)
+        e_paid.bind_entry("<Return>", save_expense)
+        e_amt.bind_entry("<Return>", save_expense)
+        _sync_method_and_repeat()
+        e_paid.focus_set()
+
+    # ------------------------------------------------------------------
+    # INTERIM EXPENSES POPUP (Pending Statement Verification)
+    # ------------------------------------------------------------------
+    def open_interim_expenses_window(self) -> None:
+        win, outer = self._create_themed_dialog(
+            "Interim Expenses — Pending Statement Verification",
+            940,
+            520,
+            resizable=True,
+            modal=False,
+            singleton_key="interim_expenses",
+        )
+        if getattr(win, "_built", False):
+            self.refresh_all()
+            return
+        setattr(win, "_built", True)
+
+        body = tk.Frame(outer, bg=SURFACE)
+        body.pack(fill="both", expand=True, padx=12, pady=10)
+
+        hdr = tk.Frame(body, bg=SURFACE)
+        hdr.pack(fill="x", pady=(0, 6))
+        title_lbl = tk.Label(
+            hdr, text="Interim Expenses (Pending Statement Verification)", bg=SURFACE, fg=BORDER, font=self._font(1, bold=True)
+        )
+        title_lbl.pack(side="left")
+        self._btn(hdr, "+ Enter Expense", lambda: self.open_enter_expense_dialog(parent=win), primary=True, small=True).pack(
+            side="right"
+        )
+
+        icols = ("date", "merchant", "instrument", "category", "amount", "receipt")
+        t_box = tk.Frame(body, bg=SURFACE)
+        t_box.pack(fill="both", expand=True, pady=(0, 8))
+        tree = ttk.Treeview(t_box, columns=icols, show="headings", selectmode="browse")
+        for cid, lbl, w in [
+            ("date", "Date", 100),
+            ("merchant", "Paid To", 230),
+            ("instrument", "Paid Via / Account", 190),
+            ("category", "Category", 150),
+            ("amount", "Amount", 105),
+            ("receipt", "Receipt", 75),
+        ]:
+            tree.heading(cid, text=lbl)
+            tree.column(cid, width=w, anchor="e" if cid == "amount" else "w")
+        vsb = ttk.Scrollbar(t_box, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=vsb.set)
+        tree.pack(side="left", fill="both", expand=True)
+        vsb.pack(side="right", fill="y")
+        self.interim_tree = tree
+
+        def refresh_interim() -> None:
+            tree.delete(*tree.get_children())
+            sym = self._sym()
+            cat_map = {c["id"]: c["name"] for c in self.data["categories"]}
+            card_map = {c["id"]: format_card_label(c) for c in self.data.get("creditCards", [])}
+            bank_map = {b["id"]: format_account_label(b) for b in self.data.get("banks", [])}
+            interims = [
+                t for t in self.data["transactions"]
+                if not t.get("deletedAt") and t.get("verificationStatus") == "interim"
+            ]
+            interims.sort(key=lambda t: (t.get("date", ""), t.get("updatedAt", 0)), reverse=True)
+            title_lbl.config(text=f"Interim Expenses — Pending Statement Verification ({len(interims)})")
+            for tx in interims:
+                inst = self._format_payment_instrument(tx, card_map, bank_map)
+                tree.insert(
+                    "",
+                    "end",
+                    iid=tx["id"],
+                    values=(
+                        tx.get("date", ""),
+                        tx.get("merchant", ""),
+                        inst,
+                        cat_map.get(tx.get("categoryId", ""), "General"),
+                        f"-{format_money(tx.get('amount', 0.0), sym)}",
+                        "Yes" if tx.get("receiptId") else "—",
+                    ),
+                )
+
+        def edit_sel() -> None:
+            sel = tree.selection()
+            if not sel:
+                self._info("Select an Expense", "Click an Interim Expense row first.", parent=win)
+                return
+            tx = next((t for t in self.data["transactions"] if t["id"] == sel[0]), None)
+            if tx:
+                self.open_enter_expense_dialog(existing=tx, parent=win)
+
+        def view_rcpt() -> None:
+            sel = tree.selection()
+            if not sel:
+                self._info("Select an Expense", "Click an Interim Expense row first.", parent=win)
+                return
+            self._open_receipt_viewer_for_tx_id(sel[0], parent=win)
+
+        def verify_sel() -> None:
+            sel = tree.selection()
+            if not sel:
+                return
+            now = now_ms()
+            for t in self.data["transactions"]:
+                if t["id"] == sel[0]:
+                    t["verificationStatus"] = "verified"
+                    t["verifiedAt"] = today_iso()
+                    t["updatedAt"] = now
+                    t["deviceId"] = self.data["settings"]["deviceId"]
+                    self.persist(f"Marked '{t['merchant']}' Verified ✓.")
+                    return
+
+        def del_sel() -> None:
+            sel = tree.selection()
+            if not sel:
+                return
+            now = now_ms()
+            for t in self.data["transactions"]:
+                if t["id"] == sel[0]:
+                    t["deletedAt"] = now
+                    t["updatedAt"] = now
+                    t["deviceId"] = self.data["settings"]["deviceId"]
+                    break
+            self.persist("Deleted interim expense.")
+
+        tree.bind("<Double-1>", lambda _e: edit_sel())
+
+        foot = tk.Frame(body, bg=SURFACE)
+        foot.pack(fill="x")
+        self._btn(foot, "Edit", edit_sel, small=True).pack(side="left", padx=(0, 6))
+        self._btn(foot, "View Receipt", view_rcpt, small=True).pack(side="left", padx=(0, 6))
+        self._btn(foot, "Mark Verified ✓", verify_sel, small=True).pack(side="left")
+        self._btn(foot, "Close", win.destroy, small=True).pack(side="right", padx=(6, 0))
+        self._btn(foot, "Delete", del_sel, danger=True, small=True).pack(side="right")
+
+        self._register_window_refresher(win, refresh_interim)
+        refresh_interim()
+
+    # ------------------------------------------------------------------
+    # AUTO-MONTHLY REGULAR EXPENSES POPUP (Repeats Monthly Under Regular Expenses)
+    # ------------------------------------------------------------------
+    def open_recurring_expenses_window(self) -> None:
+        win, outer = self._create_themed_dialog(
+            "Auto-Monthly Regular Expenses",
+            980,
+            520,
+            resizable=True,
+            modal=False,
+            singleton_key="recurring_regular_expenses",
+        )
+        if getattr(win, "_built", False):
+            self.refresh_all()
+            return
+        setattr(win, "_built", True)
+
+        body = tk.Frame(outer, bg=SURFACE)
+        body.pack(fill="both", expand=True, padx=12, pady=10)
+
+        hdr = tk.Frame(body, bg=SURFACE)
+        hdr.pack(fill="x", pady=(0, 4))
+        title_lbl = tk.Label(
+            hdr, text="Auto-Monthly Regular Expenses", bg=SURFACE, fg=BORDER, font=self._font(1, bold=True)
+        )
+        title_lbl.pack(side="left")
+        self._btn(
+            hdr,
+            "+ Add Auto-Monthly Expense",
+            lambda: self.open_enter_expense_dialog(default_repeat_monthly=True, parent=win),
+            primary=True,
+            small=True,
+        ).pack(side="right")
+
+        tk.Label(
+            body,
+            text=(
+                "These expenses are added automatically each month until edited, paused, or deleted — "
+                "and stay inside their Regular Expense category (e.g., Health Insurance / Medicare) on the Budget Sheet."
+            ),
+            bg=SURFACE,
+            fg=MUTED,
+            font=self._font(-2),
+            anchor="w",
+        ).pack(fill="x", pady=(0, 6))
+
+        rcols = ("day", "merchant", "category", "instrument", "amount", "next_date", "status")
+        t_box = tk.Frame(body, bg=SURFACE)
+        t_box.pack(fill="both", expand=True, pady=(0, 8))
+        tree = ttk.Treeview(t_box, columns=rcols, show="headings", selectmode="browse")
+        for cid, lbl, w in [
+            ("day", "Day", 60),
+            ("merchant", "Paid To", 210),
+            ("category", "Regular Category", 180),
+            ("instrument", "Paid Via / Account", 175),
+            ("amount", "Monthly Amt", 105),
+            ("next_date", "Next Auto-Add", 110),
+            ("status", "Status", 85),
+        ]:
+            tree.heading(cid, text=lbl)
+            tree.column(cid, width=w, anchor="e" if cid == "amount" else ("center" if cid in ("day", "status") else "w"))
+        vsb = ttk.Scrollbar(t_box, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=vsb.set)
+        tree.pack(side="left", fill="both", expand=True)
+        vsb.pack(side="right", fill="y")
+        self.recurring_reg_tree = tree
+
+        def refresh_recurring() -> None:
+            tree.delete(*tree.get_children())
+            sym = self._sym()
+            cat_map = {c["id"]: c["name"] for c in self.data.get("categories", [])}
+            card_map = {c["id"]: format_card_label(c) for c in self.data.get("creditCards", [])}
+            bank_map = {b["id"]: format_account_label(b) for b in self.data.get("banks", [])}
+            recs = [
+                r
+                for r in self.data.get("recurringExpenses", [])
+                if not r.get("deletedAt") and not r.get("isFixedCategory")
+            ]
+            recs.sort(key=lambda r: (not bool(r.get("active", True)), int(r.get("dayOfMonth") or 1), str(r.get("merchant", "")).lower()))
+            active_tot = round_money(sum(float(r.get("amount", 0.0)) for r in recs if r.get("active", True)))
+            title_lbl.config(
+                text=f"Auto-Monthly Regular Expenses ({len(recs)})  ·  Active Monthly Total: {format_money(active_tot, sym)}"
+            )
+            for rec in recs:
+                inst = self._format_payment_instrument(rec, card_map, bank_map)
+                nxt = next_recurring_expense_date(rec, data=self.data)
+                st = "Active" if rec.get("active", True) else "Paused"
+                tree.insert(
+                    "",
+                    "end",
+                    iid=rec["id"],
+                    values=(
+                        f"Day {int(rec.get('dayOfMonth') or 1)}",
+                        rec.get("merchant", ""),
+                        cat_map.get(rec.get("categoryId", ""), "Misc"),
+                        inst,
+                        format_money(rec.get("amount", 0.0), sym),
+                        nxt,
+                        st,
+                    ),
+                )
+
+        def edit_sel() -> None:
+            sel = tree.selection()
+            if not sel:
+                self._info("Select an Expense", "Click an auto-monthly expense row first.", parent=win)
+                return
+            rec = next((r for r in self.data.get("recurringExpenses", []) if r["id"] == sel[0]), None)
+            if rec:
+                self.open_enter_expense_dialog(existing_recurring=rec, parent=win)
+
+        def toggle_pause() -> None:
+            sel = tree.selection()
+            if not sel:
+                self._info("Select an Expense", "Click an auto-monthly expense row first.", parent=win)
+                return
+            rec = next((r for r in self.data.get("recurringExpenses", []) if r["id"] == sel[0]), None)
+            if not rec:
+                return
+            rec["active"] = not bool(rec.get("active", True))
+            rec["updatedAt"] = now_ms()
+            rec["deviceId"] = self.data["settings"]["deviceId"]
+            if rec["active"]:
+                materialize_recurring_expenses(self.data)
+            state_txt = "Resumed" if rec["active"] else "Paused"
+            self.persist(f"{state_txt} auto-monthly expense '{rec['merchant']}'.")
+
+        def del_sel() -> None:
+            sel = tree.selection()
+            if not sel:
+                self._info("Select an Expense", "Click an auto-monthly expense row first.", parent=win)
+                return
+            rec = next((r for r in self.data.get("recurringExpenses", []) if r["id"] == sel[0]), None)
+            if not rec:
+                return
+            if not self._ask_yesno(
+                "Delete Auto-Monthly Expense",
+                f"Stop and delete '{rec['merchant']}' ({format_money(rec.get('amount', 0.0), self._sym())}/mo)?\n\n"
+                "Future monthly entries will stop immediately. Already-posted past entries remain in your history.",
+                warning=True,
+                parent=win,
+            ):
+                return
+            now = now_ms()
+            rec["deletedAt"] = now
+            rec["active"] = False
+            rec["updatedAt"] = now
+            rec["deviceId"] = self.data["settings"]["deviceId"]
+            self.persist(f"Deleted auto-monthly expense '{rec['merchant']}'.")
+
+        tree.bind("<Double-1>", lambda _e: edit_sel())
+
+        foot = tk.Frame(body, bg=SURFACE)
+        foot.pack(fill="x")
+        self._btn(foot, "Edit", edit_sel, small=True).pack(side="left", padx=(0, 6))
+        self._btn(foot, "Pause / Resume", toggle_pause, small=True).pack(side="left")
+        self._btn(foot, "Close", win.destroy, small=True).pack(side="right", padx=(6, 0))
+        self._btn(foot, "Delete", del_sel, danger=True, small=True).pack(side="right")
+
+        self._register_window_refresher(win, refresh_recurring)
+        refresh_recurring()
+
+    # ------------------------------------------------------------------
+    # ACTION 2: ENTER/EDIT FIXED EXPENSES & BUDGETS (Rent, Mortgage, Loans + Due Day)
+    # ------------------------------------------------------------------
+    def open_category_dialog(
+        self,
+        existing: dict[str, Any] | None = None,
+        on_saved: Any = None,
+        default_fixed: bool = True,
+        parent: tk.Misc | None = None,
+    ) -> None:
+        win, outer = self._create_themed_dialog(
+            "Edit Fixed Expense / Budget" if existing else "Enter Fixed Expense / Budget",
+            590,
+            585,
+            parent=parent,
+        )
+        body = tk.Frame(outer, bg=SURFACE)
+        body.pack(fill="both", expand=True, padx=16, pady=12)
+        body.columnconfigure(1, weight=1)
+
+        name_v = tk.StringVar(value=existing.get("name", "") if existing else "")
+        init_freq_code = str(existing.get("frequency", "monthly")) if existing else "monthly"
+        freq_v = tk.StringVar(value=FIXED_FREQUENCY_LABEL.get(init_freq_code, "Monthly"))
+        amt_v = tk.StringVar(value=str(existing.get("monthlyBudget", 150.0)) if existing else "")
+        init_due_txt = ""
+        if existing:
+            if existing.get("nextDueDate"):
+                init_due_txt = str(existing.get("nextDueDate"))
+            elif existing.get("dueDay"):
+                init_due_txt = str(existing.get("dueDay"))
+        due_v = tk.StringVar(value=init_due_txt)
+        fixed_v = tk.BooleanVar(
+            value=bool(existing.get("isFixedCost", False)) if existing is not None else default_fixed
+        )
+        roll_v = tk.BooleanVar(value=bool(existing.get("rollover", False)) if existing else False)
+
+        init_fkind = str(existing.get("fixedKind", "bill")) if existing else "bill"
+        kind_label_map = {
+            "bill": "Fixed Bill (Rent, Mortgage, Insurance, Utilities)",
+            "loan": "Loan (Car Loan, Personal Loan — tracks balance & APR)",
+            "lease": "Lease (Car Lease — tracks term & remaining payments)",
+        }
+        kind_rev_map = {v: k for k, v in kind_label_map.items()}
+        fkind_v = tk.StringVar(value=kind_label_map.get(init_fkind, kind_label_map["bill"]))
+        term_v = tk.StringVar(value=str(existing.get("termMonths", 60)) if existing else "60")
+        rem_v = tk.StringVar(value=str(existing.get("remainingPayments", 60)) if existing else "60")
+        bal_v = tk.StringVar(value=str(existing.get("remainingBalance", 0.0)) if existing else "0.00")
+        apr_v = tk.StringVar(value=str(existing.get("interestRate", 0.0)) if existing else "0.00")
+
+        tk.Label(body, text="Expense / Category Name:", bg=SURFACE, fg=MUTED, font=self._font(-1)).grid(
+            row=0, column=0, sticky="w", pady=5, padx=(0, 10)
+        )
+        e_name = self._entry(body, name_v, width=28)
+        e_name.grid(row=0, column=1, sticky="ew", pady=5)
+
+        tk.Label(body, text="Payment Frequency:", bg=SURFACE, fg=MUTED, font=self._font(-1)).grid(
+            row=1, column=0, sticky="w", pady=5, padx=(0, 10)
+        )
+        self._dropdown(
+            body, freq_v, [lbl for _, lbl in FIXED_FREQUENCIES], width=28
+        ).grid(row=1, column=1, sticky="ew", pady=5)
+
+        tk.Label(body, text=f"Amount per Payment ({self._sym().strip()}):", bg=SURFACE, fg=MUTED, font=self._font(-1)).grid(
+            row=2, column=0, sticky="w", pady=5, padx=(0, 10)
+        )
+        e_amt = self._entry(body, amt_v, width=28)
+        e_amt.grid(row=2, column=1, sticky="ew", pady=5)
+
+        tk.Label(body, text="Due Day (1–31) or Date (YYYY-MM-DD):", bg=SURFACE, fg=MUTED, font=self._font(-1)).grid(
+            row=3, column=0, sticky="w", pady=5, padx=(0, 10)
+        )
+        e_due = self._entry(body, due_v, width=28)
+        e_due.grid(row=3, column=1, sticky="ew", pady=5)
+
+        fixed_frame = tk.Frame(body, bg=SURFACE)
+        fixed_frame.columnconfigure(1, weight=1)
+
+        tk.Label(fixed_frame, text="Fixed Expense Type:", bg=SURFACE, fg=MUTED, font=self._font(-1)).grid(
+            row=0, column=0, sticky="w", pady=4, padx=(0, 10)
+        )
+        self._dropdown(
+            fixed_frame,
+            fkind_v,
+            list(kind_label_map.values()),
+            width=30,
+            on_select=lambda _v: sync_fixed_fields(),
+        ).grid(row=0, column=1, sticky="ew", pady=4)
+
+        term_lbl = tk.Label(fixed_frame, text="Loan / Lease Term (months):", bg=SURFACE, fg=MUTED, font=self._font(-1))
+        term_ent = self._entry(fixed_frame, term_v, width=24)
+        rem_lbl = tk.Label(fixed_frame, text="Remaining Payments:", bg=SURFACE, fg=MUTED, font=self._font(-1))
+        rem_ent = self._entry(fixed_frame, rem_v, width=24)
+        bal_lbl = tk.Label(fixed_frame, text=f"Remaining Loan Balance ({self._sym().strip()}):", bg=SURFACE, fg=MUTED, font=self._font(-1))
+        bal_ent = self._entry(fixed_frame, bal_v, width=24)
+        apr_lbl = tk.Label(fixed_frame, text="Interest Rate / APR %:", bg=SURFACE, fg=MUTED, font=self._font(-1))
+        apr_ent = self._entry(fixed_frame, apr_v, width=24)
+
+        def sync_fixed_fields() -> None:
+            if fixed_v.get():
+                fixed_frame.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(4, 4))
+                fk = kind_rev_map.get(fkind_v.get(), "bill")
+                if fk in ("loan", "lease"):
+                    term_lbl.grid(row=1, column=0, sticky="w", pady=4, padx=(0, 10))
+                    term_ent.grid(row=1, column=1, sticky="ew", pady=4)
+                    rem_lbl.grid(row=2, column=0, sticky="w", pady=4, padx=(0, 10))
+                    rem_ent.grid(row=2, column=1, sticky="ew", pady=4)
+                else:
+                    term_lbl.grid_forget()
+                    term_ent.grid_forget()
+                    rem_lbl.grid_forget()
+                    rem_ent.grid_forget()
+                if fk == "loan":
+                    bal_lbl.grid(row=3, column=0, sticky="w", pady=4, padx=(0, 10))
+                    bal_ent.grid(row=3, column=1, sticky="ew", pady=4)
+                    apr_lbl.grid(row=4, column=0, sticky="w", pady=4, padx=(0, 10))
+                    apr_ent.grid(row=4, column=1, sticky="ew", pady=4)
+                else:
+                    bal_lbl.grid_forget()
+                    bal_ent.grid_forget()
+                    apr_lbl.grid_forget()
+                    apr_ent.grid_forget()
+            else:
+                fixed_frame.grid_forget()
+
+        tk.Checkbutton(
+            body,
+            text="Fixed Expense (Rent, Mortgage, Car Loan/Lease, Insurance, etc.)",
+            variable=fixed_v,
+            command=sync_fixed_fields,
+            bg=SURFACE,
+            fg=FG,
+            selectcolor=BG,
+            activebackground=SURFACE,
+            activeforeground=FG,
+            font=self._font(-1),
+        ).grid(row=4, column=0, columnspan=2, sticky="w", pady=(6, 2))
+
+        tk.Checkbutton(
+            body,
+            text="Roll over unused monthly budget into next month",
+            variable=roll_v,
+            bg=SURFACE,
+            fg=FG,
+            selectcolor=BG,
+            activebackground=SURFACE,
+            activeforeground=FG,
+            font=self._font(-1),
+        ).grid(row=5, column=0, columnspan=2, sticky="w", pady=(2, 4))
+
+        sync_fixed_fields()
+
+        def save_cat(_e: Any = None) -> None:
+            cname = name_v.get().strip()
+            if not cname:
+                self._error("Missing Name", "Please enter an expense or category name.", parent=win)
+                return
+            try:
+                cap = round_money(max(0.0, float(amt_v.get().replace("$", "").replace("€", "").replace("£", "").replace(",", "").strip())))
+            except ValueError:
+                self._error("Invalid Amount", "Please enter a valid payment amount.", parent=win)
+                return
+            due_day = 0
+            next_due_date = ""
+            raw_due = due_v.get().strip()
+            if raw_due:
+                if "-" in raw_due:
+                    try:
+                        parsed_d = dt.date.fromisoformat(raw_due)
+                        next_due_date = parsed_d.isoformat()
+                        due_day = parsed_d.day
+                    except ValueError:
+                        self._error("Invalid Due Date", "Enter a day (1–31) or full date (YYYY-MM-DD).", parent=win)
+                        return
+                else:
+                    try:
+                        due_day = int(raw_due)
+                        if due_day < 1 or due_day > 31:
+                            raise ValueError
+                    except ValueError:
+                        self._error("Invalid Due Day", "Enter a day (1–31) or full date (YYYY-MM-DD).", parent=win)
+                        return
+
+            freq_code = FIXED_FREQUENCY_CODE.get(freq_v.get().strip(), "monthly")
+            is_fixed = bool(fixed_v.get())
+            fk = kind_rev_map.get(fkind_v.get(), "bill") if is_fixed else "bill"
+            term = rem = 0
+            bal = apr = 0.0
+            if is_fixed and fk in ("loan", "lease"):
+                try:
+                    term = max(1, int(term_v.get().strip()))
+                    rem = max(0, int(rem_v.get().strip()))
+                    if fk == "loan":
+                        bal = round_money(max(0.0, float(bal_v.get() or 0.0)))
+                        apr = round(max(0.0, float(apr_v.get() or 0.0)), 3)
+                except ValueError:
+                    self._error("Invalid Loan/Lease Details", "Check term, remaining payments, balance, and APR.", parent=win)
+                    return
+
+            now = now_ms()
+            dev_id = self.data["settings"]["deviceId"]
+            fields_update = {
+                "name": cname,
+                "frequency": freq_code,
+                "monthlyBudget": cap,
+                "dueDay": due_day,
+                "nextDueDate": next_due_date,
+                "rollover": bool(roll_v.get()),
+                "isFixedCost": is_fixed,
+                "fixedKind": fk,
+                "termMonths": term,
+                "remainingPayments": rem,
+                "remainingBalance": bal,
+                "interestRate": apr,
+                "updatedAt": now,
+                "deviceId": dev_id,
+            }
+            if existing is not None:
+                existing.update(fields_update)
+            else:
+                fields_update.update({"id": generate_id("cat"), "emoji": "", "color": ACCENT, "kind": "expense"})
+                self.data["categories"].append(fields_update)
+
+            win.destroy()
+            tag = f" ({freq_v.get()})" if is_fixed else ""
+            self.persist(f"Saved '{cname}{tag}' ({format_money(cap, self._sym())}).")
+            if callable(on_saved):
+                on_saved()
+
+        def open_view_from_here() -> None:
+            win.destroy()
+            self.open_view_budgets_dialog()
+
+        btns = tk.Frame(body, bg=SURFACE)
+        btns.grid(row=7, column=0, columnspan=2, sticky="ew", pady=(14, 0))
+        self._btn(btns, "Cancel", win.destroy, small=True).pack(side="left")
+        if existing is None:
+            self._btn(btns, "View All Fixed Expenses & Budgets...", open_view_from_here, small=True).pack(
+                side="left", padx=(8, 0)
+            )
+        self._btn(btns, "Save", save_cat, primary=True, small=True).pack(side="right")
+        e_name.bind_entry("<Return>", save_cat)
+        e_amt.bind_entry("<Return>", save_cat)
+        e_due.bind_entry("<Return>", save_cat)
+        e_name.focus_set()
+
+    def open_view_budgets_dialog(self) -> None:
+        win, outer = self._create_themed_dialog(
+            "Fixed Expenses & Monthly Budgets (A–Z)", 980, 560, resizable=True, modal=False, singleton_key="view_budgets"
+        )
+        if getattr(win, "_built", False):
+            self.refresh_all()
+            return
+        setattr(win, "_built", True)
+
+        body = tk.Frame(outer, bg=SURFACE)
+        body.pack(fill="both", expand=True, padx=12, pady=10)
+
+        lh = tk.Frame(body, bg=SURFACE)
+        lh.pack(fill="x", pady=(0, 6))
+        tk.Label(
+            lh, text="Fixed Expenses & Monthly Budgets (A–Z)", bg=SURFACE, fg=FG, font=self._font(1, bold=True)
+        ).pack(side="left")
+
+        summary_lbl = tk.Label(
+            body, text="", bg=SURFACE2, fg=BORDER, font=self._font(-1, bold=True), anchor="w", padx=10, pady=5
+        )
+        summary_lbl.pack(fill="x", pady=(0, 6))
+
+        bcols = ("category", "due", "budget", "details", "spent", "remaining", "pct")
+        tree_box = tk.Frame(body, bg=SURFACE)
+        tree_box.pack(fill="both", expand=True, pady=(0, 8))
+        tree = ttk.Treeview(tree_box, columns=bcols, show="headings", selectmode="browse")
+        for cid, label, w in [
+            ("category", "Expense / Category", 230),
+            ("due", "Due Day", 70),
+            ("budget", "Monthly Amt", 110),
+            ("details", "Fixed / Loan / Lease Details", 235),
+            ("spent", "Spent", 95),
+            ("remaining", "Remaining", 95),
+            ("pct", "Used %", 65),
+        ]:
+            tree.heading(cid, text=label)
+            tree.column(cid, width=w, anchor="w" if cid in ("category", "details") else "e")
+
+        vsb = ttk.Scrollbar(tree_box, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=vsb.set)
+        tree.pack(side="left", fill="both", expand=True)
+        vsb.pack(side="right", fill="y")
+
+        def refresh_popup_table() -> None:
+            mk = today_iso()[:7]
+            sym = self._sym()
+            tree.delete(*tree.get_children())
+            rows = compute_category_budgets(self.data, mk)
+            fixed_sum = compute_fixed_costs_summary(self.data)
+            total_budget = round_money(sum(r["effectiveBudget"] for r in rows))
+            total_spent = round_money(sum(r["spent"] for r in rows))
+            summary_lbl.config(
+                text=(
+                    f"Fixed Monthly Costs: {format_money(fixed_sum['totalMonthlyFixed'], sym)}/mo   |   "
+                    f"Loan Balances: {format_money(fixed_sum['totalRemainingLoanBalance'], sym)}   |   "
+                    f"Total Monthly Budget: {format_money(total_budget, sym)}   |   "
+                    f"Spent ({mk}): {format_money(total_spent, sym)}"
+                )
+            )
+            for row in rows:
+                cat = row["category"]
+                is_fixed = bool(cat.get("isFixedCost", False))
+                disp_name = f"{cat['name']} (Fixed Cost)" if is_fixed else cat["name"]
+                freq_lbl = FIXED_FREQUENCY_LABEL.get(str(cat.get("frequency") or "monthly"), "Monthly")
+                due_d = int(cat.get("dueDay") or 0)
+                due_txt = str(cat.get("nextDueDate") or (f"Day {due_d}" if due_d > 0 else "—"))
+                fkind = str(cat.get("fixedKind", "bill"))
+                if is_fixed and fkind == "loan":
+                    details = (
+                        f"Loan ({freq_lbl}) · Bal {format_money(cat.get('remainingBalance', 0), sym)} · "
+                        f"{float(cat.get('interestRate', 0)):.2f}% · "
+                        f"{int(cat.get('remainingPayments', 0))}/{int(cat.get('termMonths', 0))} left"
+                    )
+                elif is_fixed and fkind == "lease":
+                    details = f"Lease ({freq_lbl}) · {int(cat.get('remainingPayments', 0))}/{int(cat.get('termMonths', 0))} left"
+                elif is_fixed:
+                    details = f"Fixed · {freq_lbl}"
+                else:
+                    details = f"Budget · {freq_lbl}"
+                pct = f"{row['percentUsed']}%" if row["effectiveBudget"] > 0 else "—"
+                tree.insert(
+                    "",
+                    "end",
+                    iid=cat["id"],
+                    values=(
+                        disp_name,
+                        due_txt,
+                        format_money(cat["monthlyBudget"], sym),
+                        details,
+                        format_money(row["spent"], sym),
+                        format_money(row["remaining"], sym),
+                        pct,
+                    ),
+                )
+
+        def _edit_sel() -> None:
+            sel = tree.selection()
+            if not sel:
+                self._info("Select an Item", "Click an item in the list first.", parent=win)
+                return
+            cat = next((c for c in self.data["categories"] if c["id"] == sel[0]), None)
+            if cat:
+                self.open_category_dialog(existing=cat, parent=win)
+
+        def _log_pay() -> None:
+            sel = tree.selection()
+            if not sel:
+                self._info("Select an Item", "Click a Fixed Cost or Loan/Lease item first.", parent=win)
+                return
+            try:
+                tx = apply_category_fixed_payment(self.data, sel[0])
+                self.persist(f"Logged monthly payment for '{tx['merchant']}' ({format_money(tx['amount'], self._sym())}).")
+            except ValueError as exc:
+                self._error("Cannot Log Payment", str(exc), parent=win)
+
+        def _del_sel() -> None:
+            sel = tree.selection()
+            if not sel:
+                return
+            cat = next((c for c in self.data["categories"] if c["id"] == sel[0]), None)
+            if not cat:
+                return
+            if not self._ask_yesno("Delete Item", f"Delete '{cat['name']}'?", warning=True, parent=win):
+                return
+            now = now_ms()
+            cat["deletedAt"] = now
+            cat["updatedAt"] = now
+            cat["deviceId"] = self.data["settings"]["deviceId"]
+            for rec in self.data.get("recurringExpenses", []):
+                if not rec.get("deletedAt") and rec.get("isFixedCategory") and rec.get("categoryId") == cat["id"]:
+                    rec["deletedAt"] = now
+                    rec["active"] = False
+                    rec["updatedAt"] = now
+            self.persist(f"Deleted '{cat['name']}'.")
+
+        tree.bind("<Double-1>", lambda _e: _edit_sel())
+        self._btn(lh, "+ Add New", lambda: self.open_category_dialog(default_fixed=True, parent=win), primary=True, small=True).pack(
+            side="right", padx=(6, 0)
+        )
+        self._btn(lh, "Delete", _del_sel, danger=True, small=True).pack(side="right", padx=(6, 0))
+        self._btn(lh, "Log Payment", _log_pay, small=True).pack(side="right", padx=(6, 0))
+        self._btn(lh, "Edit", _edit_sel, small=True).pack(side="right")
+
+        foot = tk.Frame(body, bg=SURFACE)
+        foot.pack(fill="x")
+        self._btn(foot, "Close", win.destroy, small=True).pack(side="right")
+
+        self._register_window_refresher(win, refresh_popup_table)
+        refresh_popup_table()
+
+    # ------------------------------------------------------------------
+    # ACTION 2B: INCOME (Date, From, Type, Amount, Method, Scan/Upload Invoice + Fixed/One-Time)
+    # ------------------------------------------------------------------
+    def open_add_income_dialog(
+        self,
+        existing: dict[str, Any] | None = None,
+        existing_fixed: dict[str, Any] | None = None,
+        default_fixed: bool = False,
+        parent: tk.Misc | None = None,
+    ) -> None:
+        is_edit_fixed = existing_fixed is not None
+        is_edit_tx = existing is not None
+        sym_clean = self._sym().strip() or "$"
+        win, outer = self._create_themed_dialog(
+            "Edit Fixed / Recurring Income"
+            if is_edit_fixed
+            else ("Edit Income" if is_edit_tx else "Enter Income"),
+            660,
+            615,
+            parent=parent,
+        )
+        body = tk.Frame(outer, bg=SURFACE)
+        body.pack(fill="both", expand=True, padx=16, pady=12)
+
+        init_sched = "fixed" if (is_edit_fixed or (not is_edit_tx and default_fixed)) else "one_time"
+        sched_var = tk.StringVar(value=init_sched)
+
+        sched_row = tk.Frame(body, bg=SURFACE)
+        sched_row.pack(fill="x", pady=(0, 4))
+        hint_lbl = tk.Label(body, text="", bg=SURFACE, fg=MUTED, font=self._font(-2), anchor="w", justify="left", wraplength=610)
+        hint_lbl.pack(fill="x", pady=(0, 6))
+
+        form = tk.Frame(body, bg=SURFACE)
+        form.pack(fill="x")
+        form.columnconfigure(1, weight=1)
+
+        src_obj = existing_fixed if is_edit_fixed else existing
+        kind_choices = [
+            "Pay / Salary",
+            "Social Security / Pension",
+            "Rent Received",
+            "Interest / Dividends",
+            "Stock Sales (Brokerage)",
+            "Stock Sales (IRA)",
+            "Refunds",
+            "Item Sold",
+            "Other Income",
+        ]
+        init_kind = str(src_obj.get("incomeKind", kind_choices[0])) if src_obj else kind_choices[0]
+        if init_kind == "Stock Sales":
+            init_kind = "Stock Sales (Brokerage)"
+        if init_kind not in kind_choices:
+            init_kind = kind_choices[0]
+        kind_v = tk.StringVar(value=init_kind)
+
+        src_v = tk.StringVar(
+            value=str(existing_fixed.get("name", ""))
+            if existing_fixed
+            else (str(existing.get("merchant", "")) if existing else "")
+        )
+        amt_v = tk.StringVar(value=f"{float(src_obj.get('amount', 0.0)):.2f}" if src_obj else "")
+        date_v = tk.StringVar(value=str(existing.get("date", today_iso())) if existing else today_iso())
+
+        init_freq_code = str(existing_fixed.get("frequency", "monthly")) if existing_fixed else "monthly"
+        freq_v = tk.StringVar(value=FIXED_FREQUENCY_LABEL.get(init_freq_code, "Monthly"))
+        init_due_txt = ""
+        if existing_fixed:
+            if existing_fixed.get("nextDueDate"):
+                init_due_txt = str(existing_fixed.get("nextDueDate"))
+            elif existing_fixed.get("dueDay"):
+                init_due_txt = str(existing_fixed.get("dueDay"))
+        due_v = tk.StringVar(value=init_due_txt)
+
+        pm_choices = ["Cash in Hand", "Debit Card", "Credit Card", "Bank / Check", "ACH", "Wire", "Brokerage Cash", "IRA Cash"]
+        pm_to_code = {
+            "Cash in Hand": "cash",
+            "Cash": "cash",
+            "Debit Card": "debit",
+            "Credit Card": "credit",
+            "Bank / Check": "check",
+            "Check": "check",
+            "ACH": "ach",
+            "Wire": "wire",
+            "Brokerage Cash": "brokerage",
+            "IRA Cash": "ira",
+        }
+        code_to_pm = {
+            "cash": "Cash in Hand",
+            "debit": "Debit Card",
+            "credit": "Credit Card",
+            "check": "Bank / Check",
+            "ach": "ACH",
+            "wire": "Wire",
+            "brokerage": "Brokerage Cash",
+            "ira": "IRA Cash",
+        }
+        init_pm_code = str(src_obj.get("paymentMethod", "ach")).lower() if src_obj else "ach"
+        method_v = tk.StringVar(value=code_to_pm.get(init_pm_code, "ACH"))
+
+        banks = sorted(
+            [b for b in self.data.get("banks", []) if not b.get("deletedAt")],
+            key=lambda b: format_account_label(b).lower(),
+        )
+        bank_id_by_lbl = {format_account_label(b): b["id"] for b in banks}
+        bank_labels = ["Cash in Hand (Wallet)"] + list(bank_id_by_lbl.keys())
+        brok_inc_labels = [format_account_label(b) for b in banks if str(b.get("accountType", "")).strip() == "Brokerage"]
+        ira_inc_labels = [format_account_label(b) for b in banks if str(b.get("accountType", "")).strip() == "IRA"]
+        cash_inc_labels = [format_account_label(b) for b in banks if str(b.get("accountType", "")).strip() == "Cash in Hand"]
+        init_bank_lbl = bank_labels[0]
+        if src_obj and src_obj.get("bankId"):
+            for lbl, bid in bank_id_by_lbl.items():
+                if bid == src_obj["bankId"]:
+                    init_bank_lbl = lbl
+                    break
+        bank_v = tk.StringVar(value=init_bank_lbl)
+
+        invoice_holder: dict[str, Any] = {
+            "dataUrl": None,
+            "ocrText": "",
+            "photoRef": None,
+            "existingReceiptId": src_obj.get("receiptId") if src_obj else None,
+        }
+        inv_status_var = tk.StringVar(
+            value="Invoice already attached." if invoice_holder["existingReceiptId"] else "Optional — scan or upload invoice offline."
+        )
+
+        def _on_inc_kind_change(chosen_k: str) -> None:
+            lk = chosen_k.strip().lower()
+            if "stock sales (ira)" in lk:
+                method_v.set("IRA Cash")
+                if ira_inc_labels:
+                    bank_v.set(ira_inc_labels[0])
+            elif "stock sales (brokerage)" in lk:
+                method_v.set("Brokerage Cash")
+                if brok_inc_labels:
+                    bank_v.set(brok_inc_labels[0])
+
+        def _on_inc_method_change(chosen_m: str) -> None:
+            mc = pm_to_code.get(chosen_m.strip(), "ach")
+            if mc == "brokerage" and brok_inc_labels:
+                bank_v.set(brok_inc_labels[0])
+            elif mc == "ira" and ira_inc_labels:
+                bank_v.set(ira_inc_labels[0])
+            elif mc == "cash":
+                bank_v.set(cash_inc_labels[0] if cash_inc_labels else bank_labels[0])
+
+        # Payment Method at top, Deposit Account / Entity right below it
+        tk.Label(form, text="PAYMENT METHOD:", bg=SURFACE, fg=FG, font=self._font(0, bold=True)).grid(
+            row=0, column=0, sticky="w", pady=5, padx=(0, 12)
+        )
+        self._dropdown(form, method_v, pm_choices, width=28, on_select=_on_inc_method_change).grid(
+            row=0, column=1, sticky="ew", pady=5
+        )
+
+        tk.Label(form, text="ENTITY / DEPOSIT ACCT:", bg=SURFACE, fg=FG, font=self._font(0, bold=True)).grid(
+            row=1, column=0, sticky="w", pady=5, padx=(0, 12)
+        )
+        self._dropdown(form, bank_v, bank_labels, width=28).grid(row=1, column=1, sticky="ew", pady=5)
+
+        date_lbl = tk.Label(form, text="DATE:", bg=SURFACE, fg=FG, font=self._font(0, bold=True))
+        e_date = self._entry(form, date_v, width=28)
+
+        freq_lbl = tk.Label(form, text="FREQUENCY:", bg=SURFACE, fg=FG, font=self._font(0, bold=True))
+        freq_drop = self._dropdown(form, freq_v, [lbl for _, lbl in FIXED_FREQUENCIES], width=28)
+        due_lbl = tk.Label(form, text="DEPOSIT DAY / DATE:", bg=SURFACE, fg=FG, font=self._font(0, bold=True))
+        e_due = self._entry(form, due_v, width=28)
+
+        tk.Label(form, text="FROM:", bg=SURFACE, fg=FG, font=self._font(0, bold=True)).grid(
+            row=4, column=0, sticky="w", pady=5, padx=(0, 12)
+        )
+        e_src = self._entry(form, src_v, width=28)
+        e_src.grid(row=4, column=1, sticky="ew", pady=5)
+
+        tk.Label(form, text="TYPE:", bg=SURFACE, fg=FG, font=self._font(0, bold=True)).grid(
+            row=5, column=0, sticky="w", pady=5, padx=(0, 12)
+        )
+        self._dropdown(form, kind_v, kind_choices, width=28, on_select=_on_inc_kind_change).grid(
+            row=5, column=1, sticky="ew", pady=5
+        )
+
+        amt_lbl = tk.Label(form, text=f"AMOUNT ({sym_clean}):", bg=SURFACE, fg=FG, font=self._font(0, bold=True))
+        amt_lbl.grid(row=6, column=0, sticky="w", pady=5, padx=(0, 12))
+        e_amt = self._entry(form, amt_v, width=28)
+        e_amt.grid(row=6, column=1, sticky="ew", pady=5)
+
+        tk.Label(form, text="INVOICE:", bg=SURFACE, fg=FG, font=self._font(0, bold=True)).grid(
+            row=7, column=0, sticky="w", pady=5, padx=(0, 12)
+        )
+        inv_ctrl = tk.Frame(form, bg=SURFACE)
+        inv_ctrl.grid(row=7, column=1, sticky="ew", pady=5)
+
+        inv_preview_card = self._card(body, bg=BG, border_color=CTRL_BORDER, parent_bg=SURFACE)
+        ip_inner = tk.Frame(inv_preview_card.body, bg=BG)
+        ip_inner.pack(fill="both", expand=True, padx=4, pady=2)
+        inv_thumb_lbl = tk.Label(ip_inner, bg=SURFACE2, fg=MUTED, text="", width=14)
+        inv_thumb_lbl.pack(side="left", padx=(0, 8), pady=2)
+        inv_ocr_txt = tk.Text(
+            ip_inner, height=3, bg=SURFACE2, fg=FG, relief="flat", bd=0, highlightthickness=0, wrap="word", font=self._font(-1)
+        )
+        inv_ocr_txt.pack(side="left", fill="both", expand=True, pady=2)
+
+        def _set_inv_text(txt: str) -> None:
+            inv_ocr_txt.config(state="normal")
+            inv_ocr_txt.delete("1.0", tk.END)
+            inv_ocr_txt.insert("1.0", txt)
+            inv_ocr_txt.config(state="disabled")
+
+        def open_camera_inv() -> None:
+            try:
+                if hasattr(os, "startfile"):
+                    os.startfile("microsoft.windows.camera:")  # type: ignore[attr-defined]
+                    inv_status_var.set("Camera opened — snap invoice, then click SCAN / UPLOAD INVOICE.")
+            except Exception as exc:
+                self._error("Cannot Open Camera", str(exc), parent=win)
+
+        def do_scan_invoice() -> None:
+            saved_dir = str(self.data.get("settings", {}).get("lastInvoiceFolder", "") or "").strip()
+            init_dir = Path(saved_dir) if (saved_dir and Path(saved_dir).exists()) else Path("C:\\")
+            fpath = filedialog.askopenfilename(
+                parent=win,
+                initialdir=str(init_dir) if init_dir.exists() else str(Path.home()),
+                title="Scan / Upload Invoice (100% Local Offline OCR)",
+                filetypes=[("Invoice Image Files", "*.jpg *.jpeg *.png *.bmp *.webp *.tif *.tiff"), ("All Files", "*.*")],
+            )
+            if not fpath:
+                return
+            self.data.setdefault("settings", {})["lastInvoiceFolder"] = str(Path(fpath).parent)
+            save_vault(self.data, self.vault_path)
+            inv_status_var.set(f"Scanning {Path(fpath).name} locally...")
+            if not inv_preview_card.winfo_ismapped():
+                inv_preview_card.pack(fill="x", pady=(4, 6), before=btns)
+            _set_inv_text("Reading invoice text offline on your computer...")
+            win.update_idletasks()
+            try:
+                with Image.open(fpath) as raw_im:
+                    thumb = raw_im.copy().convert("RGB")
+                    thumb.thumbnail((105, 85), Image.Resampling.LANCZOS)
+                    photo = ImageTk.PhotoImage(thumb)
+                    invoice_holder["photoRef"] = photo
+                    inv_thumb_lbl.config(image=photo, text="", width=0)
+
+                res = scan_receipt_offline(Path(fpath))
+                invoice_holder["dataUrl"] = res["thumbnailDataUrl"]
+                invoice_holder["ocrText"] = res["rawText"]
+                raw_found = (res.get("rawText") or "").strip()
+                _set_inv_text(
+                    raw_found if raw_found else "(Invoice attached — text too faint to read automatically; confirm fields above.)"
+                )
+                if res["merchant"] and not src_v.get().strip():
+                    src_v.set(res["merchant"])
+                if res["total"] is not None and not amt_v.get().strip():
+                    amt_v.set(f"{res['total']:.2f}")
+                if res["date"] and sched_var.get() == "one_time":
+                    date_v.set(res["date"])
+                inv_status_var.set(f"✓ Attached ({Path(fpath).name})")
+                if not del_inv_btn.winfo_ismapped():
+                    del_inv_btn.pack(side="left", padx=(0, 8), after=cam_inv_btn)
+            except Exception as exc:
+                _set_inv_text(f"Scan error: {exc}")
+                inv_status_var.set(f"Could not scan automatically: {exc}")
+                if not del_inv_btn.winfo_ismapped():
+                    del_inv_btn.pack(side="left", padx=(0, 8), after=cam_inv_btn)
+
+        def do_delete_invoice() -> None:
+            invoice_holder["dataUrl"] = None
+            invoice_holder["ocrText"] = ""
+            invoice_holder["photoRef"] = None
+            invoice_holder["existingReceiptId"] = None
+            inv_thumb_lbl.config(image="", text="", width=14)
+            _set_inv_text("")
+            if inv_preview_card.winfo_ismapped():
+                inv_preview_card.pack_forget()
+            if del_inv_btn.winfo_ismapped():
+                del_inv_btn.pack_forget()
+            inv_status_var.set("Invoice deleted — click SCAN / UPLOAD INVOICE to attach another.")
+
+        self._btn(inv_ctrl, "SCAN / UPLOAD INVOICE", do_scan_invoice, primary=True, small=True).pack(
+            side="left", padx=(0, 6)
+        )
+        cam_inv_btn = self._btn(inv_ctrl, "Open Camera", open_camera_inv, small=True)
+        cam_inv_btn.pack(side="left", padx=(0, 6))
+        del_inv_btn = self._btn(inv_ctrl, "Delete Invoice", do_delete_invoice, danger=True, small=True)
+        if invoice_holder["existingReceiptId"]:
+            del_inv_btn.pack(side="left", padx=(0, 8))
+        tk.Label(
+            inv_ctrl, textvariable=inv_status_var, bg=SURFACE, fg=ACCENT, font=self._font(-2), anchor="w"
+        ).pack(side="left", fill="x", expand=True)
+
+        btn_fixed: OvalButton
+        btn_onetime: OvalButton
+
+        def set_schedule(mode: str) -> None:
+            sched_var.set(mode)
+            btn_fixed.set_role("tab_active" if mode == "fixed" else "tab")
+            btn_onetime.set_role("tab_active" if mode == "one_time" else "tab")
+            date_lbl.grid_forget()
+            e_date.grid_forget()
+            freq_lbl.grid_forget()
+            freq_drop.grid_forget()
+            due_lbl.grid_forget()
+            e_due.grid_forget()
+            if mode == "fixed":
+                amt_lbl.config(text=f"AMOUNT / PMT ({sym_clean}):")
+                freq_lbl.grid(row=2, column=0, sticky="w", pady=5, padx=(0, 12))
+                freq_drop.grid(row=2, column=1, sticky="ew", pady=5)
+                due_lbl.grid(row=3, column=0, sticky="w", pady=5, padx=(0, 12))
+                e_due.grid(row=3, column=1, sticky="ew", pady=5)
+                hint_lbl.config(
+                    text="Enter ONCE — repeats automatically every cycle & factors into Monthly Cash-Flow & Projections without double-counting."
+                )
+            else:
+                amt_lbl.config(text=f"AMOUNT ({sym_clean}):")
+                date_lbl.grid(row=2, column=0, sticky="w", pady=5, padx=(0, 12))
+                e_date.grid(row=2, column=1, sticky="ew", pady=5)
+                hint_lbl.config(
+                    text="One-Time / Variable income — counts ONLY for this date/month & account without projecting into future months."
+                )
+
+        btn_onetime = self._btn(
+            sched_row, "ONE-TIME / VARIABLE", lambda: set_schedule("one_time"), role="tab_active", small=True
+        )
+        btn_fixed = self._btn(sched_row, "FIXED / RECURRING", lambda: set_schedule("fixed"), role="tab", small=True)
+        if not is_edit_fixed:
+            btn_onetime.pack(side="left", padx=(0, 8))
+        if not is_edit_tx:
+            btn_fixed.pack(side="left")
+        set_schedule(init_sched)
+
+        def save_income(_e: Any = None) -> None:
+            try:
+                amt = round_money(
+                    float(amt_v.get().replace("$", "").replace("€", "").replace("£", "").replace(",", "").strip())
+                )
+                if amt <= 0:
+                    raise ValueError
+            except ValueError:
+                self._error("Invalid Amount", "Please enter an income amount greater than 0.", parent=win)
+                return
+
+            ikind = kind_v.get().strip() or "Pay / Salary"
+            src = src_v.get().strip() or ikind
+            bank_id = bank_id_by_lbl.get(bank_v.get().strip(), "")
+            chosen_m = method_v.get().strip()
+            pm_code = pm_to_code.get(chosen_m, "ach")
+            now = now_ms()
+            dev_id = self.data["settings"]["deviceId"]
+
+            receipt_id = invoice_holder["existingReceiptId"]
+            if invoice_holder["dataUrl"]:
+                receipt_id = generate_id("rcpt")
+                self.data.setdefault("receipts", []).insert(
+                    0,
+                    {
+                        "id": receipt_id,
+                        "dataUrl": invoice_holder["dataUrl"],
+                        "ocrText": invoice_holder["ocrText"],
+                        "createdAt": now,
+                        "updatedAt": now,
+                        "deviceId": dev_id,
+                    },
+                )
+
+            if sched_var.get() == "fixed":
+                freq_code = FIXED_FREQUENCY_CODE.get(freq_v.get().strip(), "monthly")
+                due_raw = due_v.get().strip()
+                due_day = 0
+                next_due_iso = ""
+                if due_raw:
+                    if "-" in due_raw:
+                        try:
+                            d_parsed = dt.date.fromisoformat(due_raw)
+                            next_due_iso = d_parsed.isoformat()
+                            due_day = d_parsed.day
+                        except ValueError:
+                            self._error("Invalid Date", "Use day 1–31 (e.g. 3) or YYYY-MM-DD (e.g. 2027-01-03).", parent=win)
+                            return
+                    else:
+                        try:
+                            due_day = int(due_raw)
+                            if due_day < 1 or due_day > 31:
+                                raise ValueError
+                        except ValueError:
+                            self._error("Invalid Day", "Enter a day of month between 1 and 31 (or leave blank).", parent=win)
+                            return
+
+                fi_payload = {
+                    "name": src,
+                    "incomeKind": ikind,
+                    "amount": amt,
+                    "frequency": freq_code,
+                    "dueDay": due_day,
+                    "nextDueDate": next_due_iso,
+                    "bankId": bank_id,
+                    "paymentMethod": pm_code,
+                    "paymentLabel": chosen_m,
+                    "receiptId": receipt_id,
+                    "note": f"{ikind} ({chosen_m})",
+                    "updatedAt": now,
+                    "deviceId": dev_id,
+                }
+                if existing_fixed is not None:
+                    existing_fixed.update(fi_payload)
+                else:
+                    fi_payload["id"] = generate_id("finc")
+                    self.data.setdefault("fixedIncomes", []).append(fi_payload)
+                win.destroy()
+                freq_lbl_txt = FIXED_FREQUENCY_LABEL.get(freq_code, "Monthly")
+                self.persist(f"Saved Fixed Income '{src}' (+{format_money(amt, self._sym())} · {freq_lbl_txt}).")
+                return
+
+            d_str = date_v.get().strip() or today_iso()
+            try:
+                dt.date.fromisoformat(d_str)
+            except ValueError:
+                self._error("Invalid Date", "Please use YYYY-MM-DD format.", parent=win)
+                return
+
+            if ikind == "Pay / Salary":
+                cat_id = "cat_income_salary"
+            elif ikind == "Stock Sales (Brokerage)":
+                cat_id = "cat_income_stock_brokerage"
+            elif ikind == "Stock Sales (IRA)":
+                cat_id = "cat_income_stock_ira"
+            else:
+                cat_id = "cat_income_other"
+            payload = {
+                "date": d_str,
+                "merchant": src,
+                "amount": amt,
+                "type": "income",
+                "incomeKind": ikind,
+                "incomeSchedule": "one_time",
+                "categoryId": cat_id,
+                "creditCardId": "",
+                "bankId": bank_id,
+                "paymentMethod": pm_code,
+                "paymentLabel": chosen_m,
+                "receiptId": receipt_id,
+                "verificationStatus": "verified",
+                "note": f"{ikind} ({chosen_m})",
+                "updatedAt": now,
+                "deviceId": dev_id,
+            }
+            if existing is not None:
+                existing.update(payload)
+            else:
+                payload.update({"id": generate_id("tx"), "paidByMemberId": "member_primary", "splitMode": "personal"})
+                self.data["transactions"].insert(0, payload)
+            win.destroy()
+            self.persist(f"Saved One-Time Income '{src}' (+{format_money(amt, self._sym())} · {chosen_m}).")
+
+        def open_view_inc() -> None:
+            win.destroy()
+            self.open_view_income_dialog()
+
+        btns = tk.Frame(body, bg=SURFACE)
+        btns.pack(fill="x", side="bottom", pady=(10, 0))
+        self._btn(btns, "Cancel", win.destroy, small=True).pack(side="left")
+        if existing is None and existing_fixed is None:
+            self._btn(btns, "View / Edit Income & Fixed Income...", open_view_inc, small=True).pack(side="left", padx=(8, 0))
+        self._btn(btns, "Save Income", save_income, primary=True, small=True).pack(side="right")
+        e_src.bind_entry("<Return>", save_income)
+        e_amt.bind_entry("<Return>", save_income)
+        e_date.bind_entry("<Return>", save_income)
+        e_due.bind_entry("<Return>", save_income)
+        e_src.focus_set()
+
+    def open_view_income_dialog(self) -> None:
+        win, outer = self._create_themed_dialog(
+            "Income Manager — Fixed Recurring Income & One-Time History",
+            960,
+            610,
+            resizable=True,
+            modal=False,
+            singleton_key="view_income",
+        )
+        if getattr(win, "_built", False):
+            self.refresh_all()
+            return
+        setattr(win, "_built", True)
+
+        body = tk.Frame(outer, bg=SURFACE)
+        body.pack(fill="both", expand=True, padx=12, pady=10)
+
+        # Top Section: Fixed / Recurring Income
+        fi_hdr = tk.Frame(body, bg=SURFACE)
+        fi_hdr.pack(fill="x", pady=(0, 4))
+        fi_title_lbl = tk.Label(
+            fi_hdr, text="Fixed / Recurring Income (Auto-Applied Every Cycle)", bg=SURFACE, fg=ACCENT, font=self._font(1, bold=True)
+        )
+        fi_title_lbl.pack(side="left")
+        self._btn(
+            fi_hdr, "+ Add Fixed Income", lambda: self.open_add_income_dialog(default_fixed=True, parent=win), primary=True, small=True
+        ).pack(side="right")
+
+        fi_cols = ("name", "kind", "freq", "sched", "account", "amount", "monthly")
+        fi_box = tk.Frame(body, bg=SURFACE)
+        fi_box.pack(fill="both", expand=True, pady=(0, 4))
+        fi_tree = ttk.Treeview(fi_box, columns=fi_cols, show="headings", selectmode="browse", height=6)
+        self.fixed_income_tree = fi_tree
+        for cid, lbl, w in [
+            ("name", "Source", 190),
+            ("kind", "Type", 145),
+            ("freq", "Frequency", 105),
+            ("sched", "Deposit Day / Date", 115),
+            ("account", "Deposit To", 150),
+            ("amount", "Per Payment", 100),
+            ("monthly", "Monthly Equiv", 105),
+        ]:
+            fi_tree.heading(cid, text=lbl)
+            fi_tree.column(cid, width=w, anchor="e" if cid in ("amount", "monthly") else "w")
+        fi_vsb = ttk.Scrollbar(fi_box, orient="vertical", command=fi_tree.yview)
+        fi_tree.configure(yscrollcommand=fi_vsb.set)
+        fi_tree.pack(side="left", fill="both", expand=True)
+        fi_vsb.pack(side="right", fill="y")
+
+        fi_btns = tk.Frame(body, bg=SURFACE)
+        fi_btns.pack(fill="x", pady=(0, 10))
+        fi_tot_lbl = tk.Label(fi_btns, text="", bg=SURFACE, fg=MUTED, font=self._font(-1))
+        fi_tot_lbl.pack(side="right")
+
+        # Bottom Section: One-Time & Logged Income History
+        hdr = tk.Frame(body, bg=SURFACE)
+        hdr.pack(fill="x", pady=(0, 4))
+        tk.Label(
+            hdr, text="One-Time & Logged Income History", bg=SURFACE, fg=BORDER, font=self._font(1, bold=True)
+        ).pack(side="left")
+        self._btn(
+            hdr, "+ Add One-Time Income", lambda: self.open_add_income_dialog(default_fixed=False, parent=win), small=True
+        ).pack(side="right")
+
+        cols = ("date", "merchant", "kind", "account", "amount")
+        box = tk.Frame(body, bg=SURFACE)
+        box.pack(fill="both", expand=True, pady=(0, 8))
+        tree = ttk.Treeview(box, columns=cols, show="headings", selectmode="browse", height=7)
+        for cid, lbl, w in [
+            ("date", "Date", 100),
+            ("merchant", "Source / Description", 260),
+            ("kind", "Type", 155),
+            ("account", "Deposited To", 190),
+            ("amount", "Amount", 115),
+        ]:
+            tree.heading(cid, text=lbl)
+            tree.column(cid, width=w, anchor="e" if cid == "amount" else "w")
+        vsb = ttk.Scrollbar(box, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=vsb.set)
+        tree.pack(side="left", fill="both", expand=True)
+        vsb.pack(side="right", fill="y")
+
+        def refresh_inc() -> None:
+            sym = self._sym()
+            bank_map = {b["id"]: format_account_label(b) for b in self.data.get("banks", [])}
+
+            fi_tree.delete(*fi_tree.get_children())
+            fi_sum = compute_fixed_income_summary(self.data)
+            for row in fi_sum["rows"]:
+                fi = row["fixedIncome"]
+                flbl = FIXED_FREQUENCY_LABEL.get(str(fi.get("frequency") or "monthly"), "Monthly")
+                sched_txt = str(fi.get("nextDueDate") or (f"Day {fi['dueDay']}" if fi.get("dueDay") else "Auto"))
+                fi_tree.insert(
+                    "",
+                    "end",
+                    iid=fi["id"],
+                    values=(
+                        fi.get("name", ""),
+                        fi.get("incomeKind", "Fixed Income"),
+                        flbl,
+                        sched_txt,
+                        bank_map.get(fi.get("bankId") or "", "Cash / Unassigned"),
+                        f"+{format_money(fi.get('amount', 0.0), sym)}",
+                        f"+{format_money(row['monthlyEquivalent'], sym)}/mo",
+                    ),
+                )
+            fi_tot_lbl.config(
+                text=f"Total Monthly Fixed Income: +{format_money(fi_sum['monthlyFixedIncome'], sym)}/mo  ·  Pending This Month: +{format_money(fi_sum['remainingFixedThisMonth'], sym)}"
+            )
+
+            tree.delete(*tree.get_children())
+            incs = [t for t in self.data["transactions"] if not t.get("deletedAt") and t.get("type") == "income"]
+            incs.sort(key=lambda t: (t.get("date", ""), t.get("updatedAt", 0)), reverse=True)
+            for tx in incs:
+                tree.insert(
+                    "",
+                    "end",
+                    iid=tx["id"],
+                    values=(
+                        tx.get("date", ""),
+                        tx.get("merchant", ""),
+                        tx.get("incomeKind") or tx.get("note") or "Income",
+                        bank_map.get(tx.get("bankId") or "", "Cash / Unassigned"),
+                        f"+{format_money(tx.get('amount', 0.0), sym)}",
+                    ),
+                )
+
+        def edit_fixed() -> None:
+            sel = fi_tree.selection()
+            if not sel:
+                return
+            fi = next((x for x in self.data.get("fixedIncomes", []) if x["id"] == sel[0]), None)
+            if fi:
+                self.open_add_income_dialog(existing_fixed=fi, parent=win)
+
+        def del_fixed() -> None:
+            sel = fi_tree.selection()
+            if not sel:
+                return
+            fi = next((x for x in self.data.get("fixedIncomes", []) if x["id"] == sel[0]), None)
+            if not fi:
+                return
+            if not self._ask_yesno("Delete Fixed Income", f"Remove recurring income '{fi['name']}'?", warning=True, parent=win):
+                return
+            now = now_ms()
+            fi["deletedAt"] = now
+            fi["updatedAt"] = now
+            self.persist(f"Deleted Fixed Income '{fi['name']}'.")
+
+        def edit_sel() -> None:
+            sel = tree.selection()
+            if not sel:
+                return
+            tx = next((t for t in self.data["transactions"] if t["id"] == sel[0]), None)
+            if tx:
+                self.open_add_income_dialog(existing=tx, parent=win)
+
+        def del_sel() -> None:
+            sel = tree.selection()
+            if not sel:
+                return
+            now = now_ms()
+            for t in self.data["transactions"]:
+                if t["id"] == sel[0]:
+                    t["deletedAt"] = now
+                    t["updatedAt"] = now
+                    break
+            self.persist("Deleted income entry.")
+
+        fi_tree.bind("<Double-1>", lambda _e: edit_fixed())
+        self._btn(fi_btns, "Edit Fixed", edit_fixed, small=True).pack(side="left", padx=(0, 6))
+        self._btn(fi_btns, "Delete Fixed", del_fixed, danger=True, small=True).pack(side="left")
+
+        tree.bind("<Double-1>", lambda _e: edit_sel())
+        foot = tk.Frame(body, bg=SURFACE)
+        foot.pack(fill="x")
+        self._btn(foot, "Edit Entry", edit_sel, small=True).pack(side="left", padx=(0, 6))
+        self._btn(foot, "Delete Entry", del_sel, danger=True, small=True).pack(side="left")
+        self._btn(foot, "Close", win.destroy, small=True).pack(side="right")
+
+        self._register_window_refresher(win, refresh_inc)
+        refresh_inc()
+
+    # ------------------------------------------------------------------
+    # ACTION 4: LOG TRANSFERS (Checking/Savings/CD/Brokerage/IRA/401K "XXXX")
+    # ------------------------------------------------------------------
+    def _all_transfer_account_options(self) -> tuple[list[str], dict[str, str]]:
+        banks = sorted(
+            [b for b in self.data.get("banks", []) if not b.get("deletedAt")],
+            key=lambda b: (str(b.get("accountType", "Checking")).lower(), format_account_label(b).lower()),
+        )
+        cards = sorted(
+            [c for c in self.data.get("creditCards", []) if not c.get("deletedAt")],
+            key=lambda c: format_card_label(c).lower(),
+        )
+        id_by_lbl: dict[str, str] = {}
+        labels: list[str] = []
+        for b in banks:
+            lbl = format_account_label(b)
+            labels.append(lbl)
+            id_by_lbl[lbl] = b["id"]
+        for c in cards:
+            lbl = f"Credit Card: {format_card_label(c)}"
+            labels.append(lbl)
+            id_by_lbl[lbl] = c["id"]
+        return labels, id_by_lbl
+
+    def open_log_transfer_dialog(
+        self, existing: dict[str, Any] | None = None, parent: tk.Misc | None = None
+    ) -> None:
+        win, outer = self._create_themed_dialog(
+            "Edit Account Transfer" if existing else "Log Transfer Between Accounts", 580, 390, parent=parent
+        )
+        body = tk.Frame(outer, bg=SURFACE)
+        body.pack(fill="both", expand=True, padx=16, pady=12)
+        body.columnconfigure(1, weight=1)
+
+        labels, id_by_lbl = self._all_transfer_account_options()
+        if not labels:
+            labels = ["(Click '+ Add Account' below to add Checking, Savings, CD, Brokerage, IRA, 401K)"]
+
+        date_v = tk.StringVar(value=str(existing.get("date", today_iso())) if existing else today_iso())
+        amt_v = tk.StringVar(value=f"{float(existing.get('amount', 0.0)):.2f}" if existing else "")
+        purp_v = tk.StringVar(value=str(existing.get("purpose", "")) if existing else "")
+
+        init_from = labels[0]
+        init_to = labels[1] if len(labels) > 1 else labels[0]
+        if existing:
+            for lbl, aid in id_by_lbl.items():
+                if aid == existing.get("fromAccountId"):
+                    init_from = lbl
+                if aid == existing.get("toAccountId"):
+                    init_to = lbl
+
+        from_v = tk.StringVar(value=init_from)
+        to_v = tk.StringVar(value=init_to)
+
+        tk.Label(body, text="Date (YYYY-MM-DD):", bg=SURFACE, fg=MUTED, font=self._font(-1)).grid(
+            row=0, column=0, sticky="w", pady=6, padx=(0, 10)
+        )
+        e_date = self._entry(body, date_v, width=28)
+        e_date.grid(row=0, column=1, sticky="ew", pady=6)
+
+        tk.Label(body, text="From Account:", bg=SURFACE, fg=MUTED, font=self._font(-1)).grid(
+            row=1, column=0, sticky="w", pady=6, padx=(0, 10)
+        )
+        from_drop = self._dropdown(body, from_v, labels, width=34)
+        from_drop.grid(row=1, column=1, sticky="ew", pady=6)
+
+        tk.Label(body, text="To Account:", bg=SURFACE, fg=MUTED, font=self._font(-1)).grid(
+            row=2, column=0, sticky="w", pady=6, padx=(0, 10)
+        )
+        to_drop = self._dropdown(body, to_v, labels, width=34)
+        to_drop.grid(row=2, column=1, sticky="ew", pady=6)
+
+        tk.Label(body, text=f"Amount ({self._sym().strip()}):", bg=SURFACE, fg=MUTED, font=self._font(-1)).grid(
+            row=3, column=0, sticky="w", pady=6, padx=(0, 10)
+        )
+        e_amt = self._entry(body, amt_v, width=28)
+        e_amt.grid(row=3, column=1, sticky="ew", pady=6)
+
+        tk.Label(body, text="Purpose:", bg=SURFACE, fg=MUTED, font=self._font(-1)).grid(
+            row=4, column=0, sticky="w", pady=6, padx=(0, 10)
+        )
+        e_purp = self._entry(body, purp_v, width=28)
+        e_purp.grid(row=4, column=1, sticky="ew", pady=6)
+
+        def refresh_acct_choices() -> None:
+            nonlocal labels, id_by_lbl
+            labels, id_by_lbl = self._all_transfer_account_options()
+            if labels:
+                from_drop.set_values(labels)
+                to_drop.set_values(labels)
+                if from_v.get() not in labels:
+                    from_v.set(labels[0])
+                if to_v.get() not in labels:
+                    to_v.set(labels[1] if len(labels) > 1 else labels[0])
+
+        def save_transfer(_e: Any = None) -> None:
+            if len(id_by_lbl) < 2:
+                self._error(
+                    "Add At Least 2 Accounts",
+                    "Click '+ Add Account' below to add at least two accounts (e.g. Checking, Savings, CD, Brokerage, IRA, 401K) before logging a transfer.",
+                    parent=win,
+                )
+                return
+            d_str = date_v.get().strip() or today_iso()
+            try:
+                dt.date.fromisoformat(d_str)
+            except ValueError:
+                self._error("Invalid Date", "Please use YYYY-MM-DD format.", parent=win)
+                return
+            fid = id_by_lbl.get(from_v.get().strip(), "")
+            tid = id_by_lbl.get(to_v.get().strip(), "")
+            if not fid or not tid:
+                self._error("Select Accounts", "Choose both From Account and To Account.", parent=win)
+                return
+            if fid == tid:
+                self._error("Same Account", "From Account and To Account must be different.", parent=win)
+                return
+            try:
+                amt = round_money(
+                    float(amt_v.get().replace("$", "").replace("€", "").replace("£", "").replace(",", "").strip())
+                )
+                if amt <= 0:
+                    raise ValueError
+            except ValueError:
+                self._error("Invalid Amount", "Please enter a transfer amount greater than 0.", parent=win)
+                return
+
+            now = now_ms()
+            payload = {
+                "date": d_str,
+                "fromAccountId": fid,
+                "toAccountId": tid,
+                "amount": amt,
+                "purpose": purp_v.get().strip(),
+                "updatedAt": now,
+                "deviceId": self.data["settings"]["deviceId"],
+            }
+            if existing is not None:
+                existing.update(payload)
+            else:
+                payload["id"] = generate_id("tr")
+                self.data.setdefault("transfers", []).insert(0, payload)
+            win.destroy()
+            self.persist(
+                f"Logged transfer {format_money(amt, self._sym())}: {from_v.get()} → {to_v.get()}."
+            )
+
+        def open_history() -> None:
+            win.destroy()
+            self.open_view_transfers_dialog()
+
+        btns = tk.Frame(body, bg=SURFACE)
+        btns.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(16, 0))
+        self._btn(btns, "Cancel", win.destroy, small=True).pack(side="left")
+        self._btn(
+            btns, "+ Add Account", lambda: self.open_bank_dialog(parent=win, on_saved=refresh_acct_choices), small=True
+        ).pack(side="left", padx=(8, 0))
+        if existing is None:
+            self._btn(btns, "View Transfers...", open_history, small=True).pack(side="left", padx=(8, 0))
+        self._btn(btns, "Save Transfer", save_transfer, primary=True, small=True).pack(side="right")
+
+        e_amt.bind_entry("<Return>", save_transfer)
+        e_purp.bind_entry("<Return>", save_transfer)
+        e_amt.focus_set()
+
+    def open_view_transfers_dialog(self) -> None:
+        win, outer = self._create_themed_dialog(
+            "Transfer History (Between Accounts)", 920, 500, resizable=True, modal=False, singleton_key="view_transfers"
+        )
+        if getattr(win, "_built", False):
+            self.refresh_all()
+            return
+        setattr(win, "_built", True)
+
+        body = tk.Frame(outer, bg=SURFACE)
+        body.pack(fill="both", expand=True, padx=12, pady=10)
+
+        hdr = tk.Frame(body, bg=SURFACE)
+        hdr.pack(fill="x", pady=(0, 6))
+        tk.Label(hdr, text="Logged Account Transfers", bg=SURFACE, fg=BORDER, font=self._font(1, bold=True)).pack(side="left")
+        self._btn(hdr, "+ Log Transfer", lambda: self.open_log_transfer_dialog(parent=win), primary=True, small=True).pack(
+            side="right"
+        )
+
+        cols = ("date", "from", "to", "amount", "purpose")
+        box = tk.Frame(body, bg=SURFACE)
+        box.pack(fill="both", expand=True, pady=(0, 8))
+        tree = ttk.Treeview(box, columns=cols, show="headings", selectmode="browse")
+        for cid, lbl, w in [
+            ("date", "Date", 100),
+            ("from", "From Account", 200),
+            ("to", "To Account", 200),
+            ("amount", "Amount", 110),
+            ("purpose", "Purpose", 230),
+        ]:
+            tree.heading(cid, text=lbl)
+            tree.column(cid, width=w, anchor="e" if cid == "amount" else "w")
+        vsb = ttk.Scrollbar(box, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=vsb.set)
+        tree.pack(side="left", fill="both", expand=True)
+        vsb.pack(side="right", fill="y")
+
+        def refresh_trs() -> None:
+            tree.delete(*tree.get_children())
+            sym = self._sym()
+            id_to_lbl = {b["id"]: format_account_label(b) for b in self.data.get("banks", [])}
+            id_to_lbl.update({c["id"]: format_card_label(c) for c in self.data.get("creditCards", [])})
+            trs = [t for t in self.data.get("transfers", []) if not t.get("deletedAt")]
+            trs.sort(key=lambda t: (t.get("date", ""), t.get("updatedAt", 0)), reverse=True)
+            for tr in trs:
+                tree.insert(
+                    "",
+                    "end",
+                    iid=tr["id"],
+                    values=(
+                        tr.get("date", ""),
+                        id_to_lbl.get(tr.get("fromAccountId", ""), "Account"),
+                        id_to_lbl.get(tr.get("toAccountId", ""), "Account"),
+                        format_money(tr.get("amount", 0.0), sym),
+                        tr.get("purpose", ""),
+                    ),
+                )
+
+        def edit_sel() -> None:
+            sel = tree.selection()
+            if not sel:
+                return
+            tr = next((t for t in self.data.get("transfers", []) if t["id"] == sel[0]), None)
+            if tr:
+                self.open_log_transfer_dialog(existing=tr, parent=win)
+
+        def del_sel() -> None:
+            sel = tree.selection()
+            if not sel:
+                return
+            now = now_ms()
+            for t in self.data.get("transfers", []):
+                if t["id"] == sel[0]:
+                    t["deletedAt"] = now
+                    t["updatedAt"] = now
+                    break
+            self.persist("Deleted transfer.")
+
+        tree.bind("<Double-1>", lambda _e: edit_sel())
+        foot = tk.Frame(body, bg=SURFACE)
+        foot.pack(fill="x")
+        self._btn(foot, "Edit", edit_sel, small=True).pack(side="left", padx=(0, 6))
+        self._btn(foot, "Delete", del_sel, danger=True, small=True).pack(side="left")
+        self._btn(foot, "Close", win.destroy, small=True).pack(side="right")
+
+        self._register_window_refresher(win, refresh_trs)
+        refresh_trs()
+
+    # ------------------------------------------------------------------
+    # ACTION 5: VIEW ALL TRANSACTIONS (Filter, Sort, Download Filtered CSV, CLEAR ALL)
+    # ------------------------------------------------------------------
+    def open_all_transactions_window(self) -> None:
+        win, outer = self._create_themed_dialog(
+            "View All Transactions — Filter, Sort & Download CSV",
+            1140,
+            680,
+            resizable=True,
+            modal=False,
+            singleton_key="view_all_tx",
+        )
+        if getattr(win, "_built", False):
+            self.refresh_all()
+            return
+        setattr(win, "_built", True)
+
+        body = tk.Frame(outer, bg=SURFACE)
+        body.pack(fill="both", expand=True, padx=10, pady=8)
+
+        # Filter bar card
+        filt_card = self._card(body, bg=BG, border_color=CTRL_BORDER, parent_bg=SURFACE)
+        filt_card.pack(fill="x", pady=(0, 8))
+
+        self.tx_search_var = tk.StringVar()
+        self.tx_acct_filter_var = tk.StringVar(value="All Accounts")
+        self.tx_cat_filter_var = tk.StringVar(value="All Categories")
+        self.tx_status_filter_var = tk.StringVar(value="All")
+        self.tx_date_from_var = tk.StringVar()
+        self.tx_date_to_var = tk.StringVar()
+        self.tx_amt_min_var = tk.StringVar()
+        self.tx_amt_max_var = tk.StringVar()
+
+        r1 = tk.Frame(filt_card.body, bg=BG)
+        r1.pack(fill="x", padx=6, pady=(2, 4))
+        tk.Label(r1, text="Search:", bg=BG, fg=MUTED, font=self._font(-1)).pack(side="left", padx=(0, 4))
+        e_search = self._entry(r1, self.tx_search_var, width=18)
+        e_search.pack(side="left", padx=(0, 8))
+
+        tk.Label(r1, text="Account / Card:", bg=BG, fg=MUTED, font=self._font(-1)).pack(side="left", padx=(0, 4))
+        self.tx_acct_filter_drop = self._dropdown(
+            r1, self.tx_acct_filter_var, ["All Accounts"], width=20, on_select=lambda _v: refresh_tx_table()
+        )
+        self.tx_acct_filter_drop.pack(side="left", padx=(0, 8))
+
+        tk.Label(r1, text="Category:", bg=BG, fg=MUTED, font=self._font(-1)).pack(side="left", padx=(0, 4))
+        self.tx_cat_filter_drop = self._dropdown(
+            r1, self.tx_cat_filter_var, ["All Categories"], width=18, on_select=lambda _v: refresh_tx_table()
+        )
+        self.tx_cat_filter_drop.pack(side="left", padx=(0, 8))
+
+        def apply_filter() -> None:
+            for lbl, val in (("Date From", self.tx_date_from_var.get().strip()), ("Date To", self.tx_date_to_var.get().strip())):
+                if val:
+                    try:
+                        dt.date.fromisoformat(val)
+                    except ValueError:
+                        self._error("Invalid Date", f"{lbl} must be YYYY-MM-DD.", parent=win)
+                        return
+            for lbl, raw in (("Min Amount", self.tx_amt_min_var.get().strip()), ("Max Amount", self.tx_amt_max_var.get().strip())):
+                if raw:
+                    try:
+                        float(raw.replace("$", "").replace("€", "").replace(",", ""))
+                    except ValueError:
+                        self._error("Invalid Amount", f"{lbl} must be a valid number.", parent=win)
+                        return
+            refresh_tx_table()
+
+        def clear_filters() -> None:
+            self.tx_search_var.set("")
+            self.tx_acct_filter_var.set("All Accounts")
+            self.tx_cat_filter_var.set("All Categories")
+            self.tx_status_filter_var.set("All")
+            self.tx_date_from_var.set("")
+            self.tx_date_to_var.set("")
+            self.tx_amt_min_var.set("")
+            self.tx_amt_max_var.set("")
+            refresh_tx_table()
+
+        self._apply_transactions_filter = apply_filter  # type: ignore[method-assign]
+        self._clear_transactions_filters = clear_filters  # type: ignore[method-assign]
+
+        self._btn(r1, "Search / Filter", apply_filter, primary=True, small=True).pack(side="left", padx=(0, 6))
+        self._btn(r1, "Clear Filters", clear_filters, small=True).pack(side="left")
+
+        r2 = tk.Frame(filt_card.body, bg=BG)
+        r2.pack(fill="x", padx=6, pady=(0, 2))
+        tk.Label(r2, text="Date From:", bg=BG, fg=MUTED, font=self._font(-1)).pack(side="left", padx=(0, 4))
+        e_df = self._entry(r2, self.tx_date_from_var, width=10)
+        e_df.pack(side="left", padx=(0, 6))
+        tk.Label(r2, text="To:", bg=BG, fg=MUTED, font=self._font(-1)).pack(side="left", padx=(0, 4))
+        e_dt = self._entry(r2, self.tx_date_to_var, width=10)
+        e_dt.pack(side="left", padx=(0, 8))
+        tk.Label(r2, text=f"Amt ({self._sym().strip()}) Min:", bg=BG, fg=MUTED, font=self._font(-1)).pack(side="left", padx=(0, 4))
+        e_min = self._entry(r2, self.tx_amt_min_var, width=7)
+        e_min.pack(side="left", padx=(0, 6))
+        tk.Label(r2, text="Max:", bg=BG, fg=MUTED, font=self._font(-1)).pack(side="left", padx=(0, 4))
+        e_max = self._entry(r2, self.tx_amt_max_var, width=7)
+        e_max.pack(side="left", padx=(0, 8))
+        tk.Label(r2, text="Status:", bg=BG, fg=MUTED, font=self._font(-1)).pack(side="left", padx=(0, 4))
+        self._dropdown(
+            r2, self.tx_status_filter_var, ["All", "Interim Only", "Verified Only"], width=13, on_select=lambda _v: refresh_tx_table()
+        ).pack(side="left")
+
+        for ent in (e_search, e_df, e_dt, e_min, e_max):
+            ent.bind_entry("<Return>", lambda _e: apply_filter())
+
+        self._btn(r2, "Download Filtered CSV", lambda: self.export_filtered_csv_dialog(parent=win), primary=True, small=True).pack(
+            side="right", padx=(6, 0)
+        )
+        self._btn(r2, "Import Statement File", lambda: self.import_bank_file(parent=win), small=True).pack(side="right")
+
+        summary_lbl = tk.Label(
+            body, text="", bg=SURFACE2, fg=BORDER, font=self._font(-1, bold=True), anchor="w", padx=10, pady=4
+        )
+        summary_lbl.pack(fill="x", pady=(0, 6))
+
+        cols = ("date", "merchant", "account", "category", "amount", "receipt", "trip")
+        col_labels = {
+            "date": "Date",
+            "merchant": "Business / Merchant",
+            "account": "Account / Card",
+            "category": "Category",
+            "amount": "Amount",
+            "receipt": "Receipt",
+            "trip": "Trip Tag",
+        }
+        t_box = tk.Frame(body, bg=SURFACE)
+        t_box.pack(fill="both", expand=True, pady=(0, 6))
+        tree = ttk.Treeview(t_box, columns=cols, show="headings", selectmode="browse")
+        self.tx_tree = tree
+
+        def sort_by(c: str) -> None:
+            self._tx_sort = self._toggle_sort_state(self._tx_sort, c)
+            refresh_tx_table()
+
+        self._sort_tx_by = sort_by  # type: ignore[method-assign]
+
+        for cid, w in [
+            ("date", 105),
+            ("merchant", 250),
+            ("account", 190),
+            ("category", 155),
+            ("amount", 110),
+            ("receipt", 70),
+            ("trip", 85),
+        ]:
+            tree.heading(cid, text=col_labels[cid], command=lambda c=cid: sort_by(c))
+            tree.column(cid, width=w, anchor="e" if cid == "amount" else "w")
+        vsb = ttk.Scrollbar(t_box, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=vsb.set)
+        tree.pack(side="left", fill="both", expand=True)
+        vsb.pack(side="right", fill="y")
+
+        def refresh_tx_table() -> None:
+            banks = sorted([b for b in self.data.get("banks", []) if not b.get("deletedAt")], key=lambda b: format_account_label(b).lower())
+            cards = sorted([c for c in self.data.get("creditCards", []) if not c.get("deletedAt")], key=lambda c: format_card_label(c).lower())
+            acct_vals = ["All Accounts", "Cash", "Checking / Cash"] + [format_account_label(b) for b in banks] + [format_card_label(c) for c in cards]
+            dedup_accts: list[str] = []
+            for a in acct_vals:
+                if a not in dedup_accts:
+                    dedup_accts.append(a)
+            self.tx_acct_filter_drop.set_values(dedup_accts)
+            if self.tx_acct_filter_var.get() not in dedup_accts:
+                self.tx_acct_filter_var.set("All Accounts")
+
+            cat_vals = ["All Categories"] + sorted([c["name"] for c in self.data["categories"] if not c.get("deletedAt")], key=str.lower)
+            self.tx_cat_filter_drop.set_values(cat_vals)
+            if self.tx_cat_filter_var.get() not in cat_vals:
+                self.tx_cat_filter_var.set("All Categories")
+
+            tree.delete(*tree.get_children())
+            sym = self._sym()
+            q = self.tx_search_var.get().strip().lower()
+            acct_f = self.tx_acct_filter_var.get().strip()
+            cat_f = self.tx_cat_filter_var.get().strip()
+            status_f = self.tx_status_filter_var.get().strip()
+            d_from = self.tx_date_from_var.get().strip()
+            d_to = self.tx_date_to_var.get().strip()
+            amt_min = amt_max = None
+            if self.tx_amt_min_var.get().strip():
+                try:
+                    amt_min = float(self.tx_amt_min_var.get().strip().replace("$", "").replace("€", "").replace(",", ""))
+                except ValueError:
+                    amt_min = None
+            if self.tx_amt_max_var.get().strip():
+                try:
+                    amt_max = float(self.tx_amt_max_var.get().strip().replace("$", "").replace("€", "").replace(",", ""))
+                except ValueError:
+                    amt_max = None
+
+            cat_map = {c["id"]: c for c in self.data["categories"]}
+            card_map = {c["id"]: format_card_label(c) for c in self.data.get("creditCards", [])}
+            bank_map = {b["id"]: format_account_label(b) for b in self.data.get("banks", [])}
+
+            all_active = [t for t in self.data["transactions"] if not t.get("deletedAt")]
+            enriched: list[dict[str, Any]] = []
+            for tx in all_active:
+                is_interim = tx.get("verificationStatus") == "interim"
+                if status_f == "Interim Only" and not is_interim:
+                    continue
+                if status_f == "Verified Only" and is_interim:
+                    continue
+                cat = cat_map.get(tx.get("categoryId", ""), {"name": "Other"})
+                cat_name = str(cat.get("name", "Other"))
+                if tx.get("creditCardId"):
+                    acct_base = card_map.get(tx["creditCardId"], "Credit Card")
+                elif tx.get("bankId"):
+                    acct_base = bank_map.get(tx["bankId"], "Checking / Cash")
+                elif tx.get("paymentMethod") == "cash":
+                    acct_base = "Cash"
+                else:
+                    acct_base = "Checking / Cash"
+
+                if acct_f != "All Accounts" and acct_base != acct_f:
+                    continue
+                if cat_f != "All Categories" and cat_name != cat_f:
+                    continue
+                tx_date = str(tx.get("date", ""))
+                if d_from and tx_date < d_from:
+                    continue
+                if d_to and tx_date > d_to:
+                    continue
+                raw_amt = float(tx.get("amount", 0.0))
+                if amt_min is not None and raw_amt < amt_min:
+                    continue
+                if amt_max is not None and raw_amt > amt_max:
+                    continue
+
+                inst_disp = f"{self._format_payment_instrument(tx, card_map, bank_map)} [Interim]" if is_interim else acct_base
+                hay = f"{tx.get('merchant','')} {tx.get('note','')} {cat_name} {acct_base} {inst_disp} {tx.get('tripTag','')} {tx_date}".lower()
+                if q and q not in hay:
+                    continue
+
+                is_pos = tx.get("type") in ("income", "card_payment")
+                signed_amt = raw_amt if is_pos else -raw_amt
+                sign = "+" if is_pos else "-"
+                note = tx.get("note", "")
+                merch_disp = f"{tx['merchant']}  ({note})" if note else tx["merchant"]
+                cat_disp = f"{cat_name} (Fixed Cost)" if cat.get("isFixedCost") else cat_name
+                enriched.append(
+                    {
+                        "tx": tx,
+                        "date": tx_date,
+                        "merchant": str(tx.get("merchant", "")).lower(),
+                        "merch_disp": merch_disp,
+                        "account": inst_disp.lower(),
+                        "acct_lbl": inst_disp,
+                        "category": cat_name.lower(),
+                        "cat_disp": cat_disp,
+                        "amount": signed_amt,
+                        "amt_str": f"{sign}{format_money(raw_amt, sym)}",
+                        "receipt": "yes" if tx.get("receiptId") else "",
+                        "receipt_disp": "Yes" if tx.get("receiptId") else "",
+                        "trip": str(tx.get("tripTag", "")).lower(),
+                        "trip_disp": f"#{tx['tripTag']}" if tx.get("tripTag") else "",
+                        "updatedAt": int(tx.get("updatedAt", 0)),
+                    }
+                )
+
+            scol, sdesc = self._tx_sort
+            if scol == "date":
+                enriched.sort(key=lambda r: (r["date"], r["updatedAt"]), reverse=sdesc)
+            elif scol == "amount":
+                enriched.sort(key=lambda r: (r["amount"], r["date"]), reverse=sdesc)
+            else:
+                enriched.sort(key=lambda r: (r[scol], r["date"]), reverse=sdesc)
+
+            self._update_sort_headings(tree, col_labels, scol, sdesc)
+            self._last_filtered_txs = [r["tx"] for r in enriched]
+            for r in enriched:
+                tree.insert(
+                    "",
+                    "end",
+                    iid=r["tx"]["id"],
+                    values=(r["date"], r["merch_disp"], r["acct_lbl"], r["cat_disp"], r["amt_str"], r["receipt_disp"], r["trip_disp"]),
+                )
+            filt_net = round_money(sum(r["amount"] for r in enriched))
+            summary_lbl.config(
+                text=f"Showing {len(enriched)} of {len(all_active)} entries   ·   Filtered Net: {format_money(filt_net, sym)}   ·   Click any heading to sort ▲/▼"
+            )
+
+        def edit_sel() -> None:
+            sel = tree.selection()
+            if not sel:
+                return
+            tx = next((t for t in self.data["transactions"] if t["id"] == sel[0]), None)
+            if not tx:
+                return
+            if tx.get("type") == "income":
+                self.open_add_income_dialog(existing=tx, parent=win)
+            else:
+                self.open_enter_expense_dialog(existing=tx, parent=win)
+
+        def del_sel() -> None:
+            sel = tree.selection()
+            if not sel:
+                return
+            now = now_ms()
+            for t in self.data["transactions"]:
+                if t["id"] == sel[0]:
+                    t["deletedAt"] = now
+                    t["updatedAt"] = now
+                    break
+            self.persist("Deleted transaction.")
+
+        tree.bind("<Double-1>", lambda _e: edit_sel())
+
+        foot = tk.Frame(body, bg=SURFACE)
+        foot.pack(fill="x")
+        self._btn(foot, "Edit Entry", edit_sel, small=True).pack(side="left", padx=(0, 6))
+        self._btn(foot, "Recategorize & Remember", lambda: self._recategorize_from_tree(tree, parent=win), small=True).pack(
+            side="left", padx=(0, 6)
+        )
+        self._btn(
+            foot, "View Receipt Photo", lambda: (tree.selection() and self._open_receipt_viewer_for_tx_id(tree.selection()[0], parent=win)), small=True
+        ).pack(side="left")
+        self._btn(foot, "Close", win.destroy, small=True).pack(side="right", padx=(6, 0))
+        self._btn(foot, "CLEAR ALL", lambda: self.clear_all_transactions(parent=win), danger=True, small=True).pack(
+            side="right", padx=(6, 0)
+        )
+        self._btn(foot, "Delete Selected", del_sel, danger=True, small=True).pack(side="right")
+
+        self._register_window_refresher(win, refresh_tx_table)
+        refresh_tx_table()
+
+    # ------------------------------------------------------------------
+    # ACTION 6: VIEW CREDIT/DEBIT TRANSACTIONS (With Closing Date, Cycle, Side Panel)
+    # ------------------------------------------------------------------
+    def open_credit_cards_window(self) -> None:
+        win, outer = self._create_themed_dialog(
+            "View Credit Card Transactions",
+            1140,
+            680,
+            resizable=True,
+            modal=False,
+            singleton_key="view_cards",
+        )
+        if getattr(win, "_built", False):
+            self.refresh_all()
+            return
+        setattr(win, "_built", True)
+
+        stage = tk.Frame(outer, bg=SURFACE)
+        stage.pack(fill="both", expand=True, padx=10, pady=8)
+        main_host = tk.Frame(stage, bg=SURFACE)
+        main_host.pack(side="left", fill="both", expand=True)
+
+        sel_card = self._card(main_host, bg=BG, border_color=CTRL_BORDER, parent_bg=SURFACE)
+        sel_card.pack(fill="x", pady=(0, 8))
+
+        self.selected_card_var = tk.StringVar(value="All Credit Cards")
+
+        row1 = tk.Frame(sel_card.body, bg=BG)
+        row1.pack(fill="x", padx=6, pady=(2, 4))
+        tk.Label(row1, text="View Credit Card:", bg=BG, fg=MUTED, font=self._font(0, bold=True)).pack(side="left", padx=(0, 8))
+        self.card_selector_drop = self._dropdown(
+            row1, self.selected_card_var, ["All Credit Cards"], width=26, on_select=lambda _v: refresh_cards()
+        )
+        self.card_selector_drop.pack(side="left", padx=(0, 10))
+        self._btn(row1, "+ Add Card", lambda: self.open_credit_card_dialog(parent=win), primary=True, small=True).pack(
+            side="left", padx=(0, 6)
+        )
+        self._btn(row1, "Edit", lambda: self.edit_selected_card(parent=win), small=True).pack(side="left", padx=(0, 6))
+        self._btn(row1, "Delete", lambda: self.delete_selected_card(parent=win), danger=True, small=True).pack(side="left")
+
+        side_panel_ctl = self._build_embedded_browser_panel(stage, win, "card")
+        self._btn(
+            row1,
+            "Open Website ↗",
+            lambda: side_panel_ctl["open"](self._get_selected_card(allow_fallback=True)),
+            small=True,
+        ).pack(side="right")
+
+        row2 = tk.Frame(sel_card.body, bg=BG)
+        row2.pack(fill="x", padx=6, pady=(2, 2))
+        self._btn(
+            row2, "Import Statement File", lambda: self.import_bank_file(target_kind="card", parent=win), primary=True, small=True
+        ).pack(side="left", padx=(0, 6))
+        self._btn(
+            row2, "Set Default Folder", lambda: self.choose_default_statement_folder("card", parent=win), small=True
+        ).pack(side="left", padx=(0, 6))
+        self._btn(row2, "Log Payment", lambda: self.log_selected_card_payment(parent=win), small=True).pack(side="left")
+
+        card_folder_lbl = tk.Label(
+            sel_card.body, text="", bg=BG, fg=MUTED, font=self._font(-2), anchor="w", justify="left"
+        )
+        card_folder_lbl.pack(fill="x", padx=8, pady=(2, 2))
+
+        info_lbl = tk.Label(
+            main_host, text="", bg=SURFACE2, fg=WARN, font=self._font(0, bold=True), anchor="w", justify="left", wraplength=980, padx=10, pady=6
+        )
+        info_lbl.pack(fill="x", pady=(0, 2))
+        contact_lbl = tk.Label(
+            main_host, text="", bg=SURFACE2, fg=MUTED, font=self._font(-1), anchor="w", justify="left", wraplength=980, padx=10, pady=4
+        )
+        contact_lbl.pack(fill="x", pady=(0, 6))
+
+        cc_cols = ("date", "merchant", "account", "category", "amount")
+        col_labels = {
+            "date": "Date",
+            "merchant": "Business / Description",
+            "account": "Credit Card",
+            "category": "Category / Type",
+            "amount": "Amount",
+        }
+        c_box = tk.Frame(main_host, bg=SURFACE)
+        c_box.pack(fill="both", expand=True, pady=(0, 6))
+        tree = ttk.Treeview(c_box, columns=cc_cols, show="headings", selectmode="browse")
+        self.card_charges_tree = tree
+
+        def sort_cards(c: str) -> None:
+            self._card_sort = self._toggle_sort_state(self._card_sort, c)
+            refresh_cards()
+
+        self._sort_card_by = sort_cards  # type: ignore[method-assign]
+
+        for cid, w in [("date", 105), ("merchant", 310), ("account", 180), ("category", 160), ("amount", 115)]:
+            tree.heading(cid, text=col_labels[cid], command=lambda c=cid: sort_cards(c))
+            tree.column(cid, width=w, anchor="e" if cid == "amount" else "w")
+        vsb = ttk.Scrollbar(c_box, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=vsb.set)
+        tree.pack(side="left", fill="both", expand=True)
+        vsb.pack(side="right", fill="y")
+
+        def refresh_cards() -> None:
+            sym = self._sym()
+            self.statement_folders = get_statement_folders(self.vault_dir, self.data.get("settings"))
+            card_folder_lbl.config(text=f"Default Statements Folder: {self.statement_folders['card']}")
+            cards = sorted(
+                [c for c in self.data.get("creditCards", []) if not c.get("deletedAt")],
+                key=lambda c: format_card_label(c).lower(),
+            )
+            names = ["All Credit Cards"] + [format_card_label(c) for c in cards]
+            self.card_selector_drop.set_values(names)
+            if self.selected_card_var.get() not in names:
+                self.selected_card_var.set("All Credit Cards")
+
+            card_map = {c["id"]: format_card_label(c) for c in cards}
+            cc_sum = compute_credit_card_summary(self.data)
+            if not cards:
+                tree.delete(*tree.get_children())
+                info_lbl.config(text="No credit card added yet — click '+ Add Card' above to track closing dates, cycle debt & statements.")
+                contact_lbl.config(text="")
+                return
+
+            chosen = self.selected_card_var.get().strip()
+            if chosen == "All Credit Cards":
+                card_ids = set(card_map.keys())
+                txs = [t for t in self.data["transactions"] if not t.get("deletedAt") and t.get("creditCardId") in card_ids]
+                next_close = min(r["cycleEnd"] for r in cc_sum["rows"])
+                info_lbl.config(
+                    text=(
+                        f"All Credit Cards ({len(cards)})   ·   Entries: {len(txs)}   ·   "
+                        f"Total Debt: {format_money(cc_sum['totalDebt'], sym)}   ·   "
+                        f"Cycle Charges: {format_money(cc_sum['totalCycleCharges'], sym)}   ·   "
+                        f"Carryover: {format_money(cc_sum['totalCarryover'], sym)}   ·   Next Close: {next_close}"
+                    )
+                )
+                contact_lbl.config(text="Select an individual card above to view its billing cycle dates, APR, phone, email, website & address.")
+            else:
+                card = self._get_selected_card(allow_fallback=True)
+                assert card is not None
+                row = next((r for r in cc_sum["rows"] if r["card"]["id"] == card["id"]), None)
+                carry = row["carryoverBalance"] if row else float(card.get("carryoverBalance", 0.0))
+                cyc_chg = row["cycleCharges"] if row else 0.0
+                debt = row["currentBalance"] if row else carry
+                c_start = row["cycleStart"] if row else ""
+                c_end = row["cycleEnd"] if row else ""
+                apr_txt = f"   ·   APR: {float(card.get('apr', 0.0)):.2f}%" if float(card.get("apr", 0.0)) > 0 else ""
+                info_lbl.config(
+                    text=(
+                        f"{format_card_label(card)}   ·   Total Debt: {format_money(debt, sym)}   ·   "
+                        f"Cycle ({c_start} → {c_end}): {format_money(cyc_chg, sym)}   ·   "
+                        f"Carryover: {format_money(carry, sym)}{apr_txt}"
+                    )
+                )
+                parts = []
+                if card.get("phone"):
+                    parts.append(f"Phone: {card['phone']}")
+                if card.get("email"):
+                    parts.append(f"Email: {card['email']}")
+                if card.get("website"):
+                    parts.append(f"Website: {card['website']}")
+                if card.get("address"):
+                    parts.append(f"Address: {card['address']}")
+                contact_lbl.config(text="   ·   ".join(parts) if parts else "Click 'Edit' to add Closing Date, Last 4, Phone, Email, Website & Address.")
+                txs = [t for t in self.data["transactions"] if not t.get("deletedAt") and t.get("creditCardId") == card["id"]]
+
+            self._populate_account_charges_tree(
+                tree, txs, card_map, "creditCardId", "Credit Card", self._card_sort, col_labels, is_card_view=True
+            )
+
+        def del_entry() -> None:
+            sel = tree.selection()
+            if not sel:
+                return
+            now = now_ms()
+            for t in self.data["transactions"]:
+                if t["id"] == sel[0]:
+                    t["deletedAt"] = now
+                    t["updatedAt"] = now
+                    break
+            self.persist("Deleted credit card entry.")
+
+        foot = tk.Frame(main_host, bg=SURFACE)
+        foot.pack(fill="x")
+        self._btn(foot, "Recategorize", lambda: self._recategorize_from_tree(tree, parent=win), small=True).pack(
+            side="left", padx=(0, 6)
+        )
+        self._btn(foot, "Move to Debit", lambda: self.move_entries_to_destination(tree, "card", "debit", parent=win), small=True).pack(
+            side="left", padx=(0, 5)
+        )
+        self._btn(foot, "Move to CC", lambda: self.move_entries_to_destination(tree, "card", "cc", parent=win), small=True).pack(
+            side="left", padx=(0, 5)
+        )
+        self._btn(foot, "Move to Bank", lambda: self.move_entries_to_destination(tree, "card", "bank", parent=win), small=True).pack(
+            side="left", padx=(0, 5)
+        )
+        self._btn(foot, "Move to Brokerage", lambda: self.move_entries_to_destination(tree, "card", "brokerage", parent=win), small=True).pack(
+            side="left"
+        )
+        self._btn(foot, "Close", win.destroy, small=True).pack(side="right", padx=(6, 0))
+        self._btn(foot, "CLEAR ALL", lambda: self.clear_all_card_charges(parent=win), danger=True, small=True).pack(
+            side="right", padx=(6, 0)
+        )
+        self._btn(foot, "Delete Entry", del_entry, danger=True, small=True).pack(side="right")
+
+        self._register_window_refresher(win, refresh_cards)
+        refresh_cards()
+
+    # ------------------------------------------------------------------
+    # ACTION 7: VIEW BANKING TRANSACTIONS (Checking / Savings / CD / Brokerage / IRA / 401K)
+    # ------------------------------------------------------------------
+    def open_banking_window(self) -> None:
+        win, outer = self._create_themed_dialog(
+            "View Banking & Debit Accounts (Checking, Savings, Debit, Brokerage, CDs)",
+            1140,
+            680,
+            resizable=True,
+            modal=False,
+            singleton_key="view_banks",
+        )
+        if getattr(win, "_built", False):
+            self.refresh_all()
+            return
+        setattr(win, "_built", True)
+
+        stage = tk.Frame(outer, bg=SURFACE)
+        stage.pack(fill="both", expand=True, padx=10, pady=8)
+        main_host = tk.Frame(stage, bg=SURFACE)
+        main_host.pack(side="left", fill="both", expand=True)
+
+        sel_card = self._card(main_host, bg=BG, border_color=CTRL_BORDER, parent_bg=SURFACE)
+        sel_card.pack(fill="x", pady=(0, 8))
+
+        self.selected_bank_var = tk.StringVar(value="All Accounts")
+
+        row1 = tk.Frame(sel_card.body, bg=BG)
+        row1.pack(fill="x", padx=6, pady=(2, 4))
+        tk.Label(row1, text="View Account:", bg=BG, fg=MUTED, font=self._font(0, bold=True)).pack(side="left", padx=(0, 8))
+        self.bank_selector_drop = self._dropdown(
+            row1, self.selected_bank_var, ["All Accounts"], width=28, on_select=lambda _v: refresh_banks()
+        )
+        self.bank_selector_drop.pack(side="left", padx=(0, 10))
+        self._btn(row1, "+ Add Account", lambda: self.open_bank_dialog(parent=win), primary=True, small=True).pack(
+            side="left", padx=(0, 6)
+        )
+        self._btn(row1, "Edit", lambda: self.edit_selected_bank(parent=win), small=True).pack(side="left", padx=(0, 6))
+        self._btn(row1, "Delete", lambda: self.delete_selected_bank(parent=win), danger=True, small=True).pack(side="left")
+
+        side_panel_ctl = self._build_embedded_browser_panel(stage, win, "bank")
+        self._btn(
+            row1,
+            "Open Online Banking ↗",
+            lambda: side_panel_ctl["open"](self._get_selected_bank(allow_fallback=True)),
+            small=True,
+        ).pack(side="right")
+
+        row2 = tk.Frame(sel_card.body, bg=BG)
+        row2.pack(fill="x", padx=6, pady=(2, 2))
+        self._btn(
+            row2, "Import Statement File", lambda: self.import_bank_file(target_kind="bank", parent=win), primary=True, small=True
+        ).pack(side="left", padx=(0, 6))
+        self._btn(
+            row2, "Set Default Folder", lambda: self.choose_default_statement_folder("bank", parent=win), small=True
+        ).pack(side="left")
+
+        bank_folder_lbl = tk.Label(
+            sel_card.body, text="", bg=BG, fg=MUTED, font=self._font(-2), anchor="w", justify="left"
+        )
+        bank_folder_lbl.pack(fill="x", padx=8, pady=(2, 2))
+
+        info_lbl = tk.Label(
+            main_host, text="", bg=SURFACE2, fg=BORDER, font=self._font(0, bold=True), anchor="w", justify="left", wraplength=980, padx=10, pady=6
+        )
+        info_lbl.pack(fill="x", pady=(0, 2))
+        contact_lbl = tk.Label(
+            main_host, text="", bg=SURFACE2, fg=MUTED, font=self._font(-1), anchor="w", justify="left", wraplength=980, padx=10, pady=4
+        )
+        contact_lbl.pack(fill="x", pady=(0, 6))
+
+        cols = ("date", "merchant", "account", "category", "amount")
+        col_labels = {
+            "date": "Date",
+            "merchant": "Business / Description",
+            "account": "Account",
+            "category": "Category / Type",
+            "amount": "Amount",
+        }
+        b_box = tk.Frame(main_host, bg=SURFACE)
+        b_box.pack(fill="both", expand=True, pady=(0, 6))
+        tree = ttk.Treeview(b_box, columns=cols, show="headings", selectmode="browse")
+        self.bank_charges_tree = tree
+
+        def sort_banks(c: str) -> None:
+            self._bank_sort = self._toggle_sort_state(self._bank_sort, c)
+            refresh_banks()
+
+        self._sort_bank_by = sort_banks  # type: ignore[method-assign]
+
+        for cid, w in [("date", 105), ("merchant", 310), ("account", 190), ("category", 160), ("amount", 115)]:
+            tree.heading(cid, text=col_labels[cid], command=lambda c=cid: sort_banks(c))
+            tree.column(cid, width=w, anchor="e" if cid == "amount" else "w")
+        vsb = ttk.Scrollbar(b_box, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=vsb.set)
+        tree.pack(side="left", fill="both", expand=True)
+        vsb.pack(side="right", fill="y")
+
+        def refresh_banks() -> None:
+            sym = self._sym()
+            self.statement_folders = get_statement_folders(self.vault_dir, self.data.get("settings"))
+            bank_folder_lbl.config(text=f"Default Statements Folder: {self.statement_folders['bank']}")
+            banks = sorted(
+                [b for b in self.data.get("banks", []) if not b.get("deletedAt")],
+                key=lambda b: format_account_label(b).lower(),
+            )
+            names = ["All Accounts"] + [format_account_label(b) for b in banks]
+            self.bank_selector_drop.set_values(names)
+            if self.selected_bank_var.get() not in names:
+                self.selected_bank_var.set("All Accounts")
+
+            bank_map = {b["id"]: format_account_label(b) for b in banks}
+            acct_bal = compute_account_balances(self.data)
+            if not banks:
+                tree.delete(*tree.get_children())
+                info_lbl.config(text="No bank/deposit account added yet — click '+ Add Account' above to add Checking, Savings, CD, Brokerage, IRA, or 401K.")
+                contact_lbl.config(text="")
+                return
+
+            chosen = self.selected_bank_var.get().strip()
+            if chosen == "All Accounts":
+                bank_ids = set(bank_map.keys())
+                txs = [t for t in self.data["transactions"] if not t.get("deletedAt") and not t.get("creditCardId") and t.get("bankId") in bank_ids]
+                info_lbl.config(
+                    text=(
+                        f"All Accounts ({len(banks)})   ·   Checking: {format_money(acct_bal['checkingTotal'], sym)}   ·   "
+                        f"Debit: {format_money(acct_bal['debitTotal'], sym)}   ·   "
+                        f"Savings: {format_money(acct_bal['savingsTotal'], sym)}   ·   "
+                        f"Brokerage: {format_money(acct_bal['brokerageTotal'], sym)}   ·   "
+                        f"CDs: {format_money(acct_bal['cdTotal'], sym)}   ·   Entries: {len(txs)}"
+                    )
+                )
+                contact_lbl.config(text="Select an individual account above to view its estimated balance, transfers, and contact details.")
+            else:
+                bank = self._get_selected_bank(allow_fallback=True)
+                assert bank is not None
+                row = next((r for r in acct_bal["rows"] if r["account"]["id"] == bank["id"]), None)
+                est = row["estimatedBalance"] if row else float(bank.get("anchorBalance", 0.0))
+                tr_net = round_money((row["transfersIn"] - row["transfersOut"]) if row else 0.0)
+                txs = [t for t in self.data["transactions"] if not t.get("deletedAt") and not t.get("creditCardId") and t.get("bankId") == bank["id"]]
+                info_lbl.config(
+                    text=(
+                        f"{format_account_label(bank)}   ·   Est. Balance: {format_money(est, sym)}   ·   "
+                        f"Transfers Net: {format_money(tr_net, sym)}   ·   Entries: {len(txs)}"
+                    )
+                )
+                parts = []
+                if bank.get("phone"):
+                    parts.append(f"Phone: {bank['phone']}")
+                if bank.get("email"):
+                    parts.append(f"Email: {bank['email']}")
+                if bank.get("website"):
+                    parts.append(f"Website: {bank['website']}")
+                if bank.get("address"):
+                    parts.append(f"Address: {bank['address']}")
+                contact_lbl.config(text="   ·   ".join(parts) if parts else "Click 'Edit' to set Last 4, Last Known Balance, Phone, Email, Website & Address.")
+
+            self._populate_account_charges_tree(
+                tree, txs, bank_map, "bankId", "Account", self._bank_sort, col_labels, is_card_view=False
+            )
+
+        def del_entry() -> None:
+            sel = tree.selection()
+            if not sel:
+                return
+            now = now_ms()
+            for t in self.data["transactions"]:
+                if t["id"] == sel[0]:
+                    t["deletedAt"] = now
+                    t["updatedAt"] = now
+                    break
+            self.persist("Deleted bank entry.")
+
+        foot = tk.Frame(main_host, bg=SURFACE)
+        foot.pack(fill="x")
+        self._btn(foot, "Recategorize", lambda: self._recategorize_from_tree(tree, parent=win), small=True).pack(
+            side="left", padx=(0, 6)
+        )
+        self._btn(foot, "Move to Debit", lambda: self.move_entries_to_destination(tree, "bank", "debit", parent=win), small=True).pack(
+            side="left", padx=(0, 5)
+        )
+        self._btn(foot, "Move to CC", lambda: self.move_entries_to_destination(tree, "bank", "cc", parent=win), small=True).pack(
+            side="left", padx=(0, 5)
+        )
+        self._btn(foot, "Move to Bank", lambda: self.move_entries_to_destination(tree, "bank", "bank", parent=win), small=True).pack(
+            side="left", padx=(0, 5)
+        )
+        self._btn(foot, "Move to Brokerage", lambda: self.move_entries_to_destination(tree, "bank", "brokerage", parent=win), small=True).pack(
+            side="left"
+        )
+        self._btn(foot, "Close", win.destroy, small=True).pack(side="right", padx=(6, 0))
+        self._btn(foot, "CLEAR ALL", lambda: self.clear_all_bank_charges(parent=win), danger=True, small=True).pack(
+            side="right", padx=(6, 0)
+        )
+        self._btn(foot, "Delete Entry", del_entry, danger=True, small=True).pack(side="right")
+
+        self._register_window_refresher(win, refresh_banks)
+        refresh_banks()
+
+    def _build_embedded_browser_panel(
+        self, stage: tk.Frame, owner_win: tk.Toplevel, target_kind: str
+    ) -> dict[str, Any]:
+        """Collapsible Preferred Browser Side Panel docked on the right side of Banks or Cards window."""
+        panel = self._card(stage, bg=BG, border_color=BORDER, parent_bg=SURFACE)
+        sp = panel.body
+        sp.configure(width=300)
+
+        state: dict[str, Any] = {"item": None}
+
+        sph = tk.Frame(sp, bg=BG)
+        sph.pack(fill="x", padx=6, pady=(2, 6))
+        tk.Label(sph, text="Browser Side Panel", bg=BG, fg=BORDER, font=self._font(0, bold=True)).pack(side="left")
+
+        acct_lbl = tk.Label(
+            sp, text="", bg=SURFACE2, fg=FG, font=self._font(-1, bold=True), anchor="w", padx=8, pady=5, wraplength=270, justify="left"
+        )
+        acct_lbl.pack(fill="x", padx=6, pady=(0, 8))
+
+        installed_names = [b["name"] for b in detect_installed_browsers()] + ["Custom Browser..."]
+        saved_browser = str(self.data["settings"].get("preferredBrowser", "System Default Browser"))
+        if saved_browser not in installed_names:
+            saved_browser = installed_names[0]
+        pref_var = tk.StringVar(value=saved_browser)
+
+        def on_browser_pick(chosen: str) -> None:
+            if chosen == "Custom Browser...":
+                exe = filedialog.askopenfilename(
+                    parent=owner_win, title="Select Preferred Browser Executable", filetypes=[("Browser Application", "*.exe")]
+                )
+                if exe:
+                    self.data["settings"]["preferredBrowser"] = "Custom Browser..."
+                    self.data["settings"]["customBrowserExe"] = exe
+                    save_vault(self.data, self.vault_path)
+                    return
+                pref_var.set("System Default Browser")
+                chosen = "System Default Browser"
+            self.data["settings"]["preferredBrowser"] = chosen
+            save_vault(self.data, self.vault_path)
+
+        tk.Label(sp, text="Preferred Browser:", bg=BG, fg=MUTED, font=self._font(-1)).pack(anchor="w", padx=6, pady=(0, 2))
+        self._dropdown(sp, pref_var, installed_names, width=24, on_select=on_browser_pick).pack(fill="x", padx=6, pady=(0, 8))
+
+        tk.Label(sp, text="Website URL:", bg=BG, fg=MUTED, font=self._font(-1)).pack(anchor="w", padx=6, pady=(0, 2))
+        url_var = tk.StringVar()
+        url_ent = self._entry(sp, url_var, width=24)
+        url_ent.pack(fill="x", padx=6, pady=(0, 8))
+
+        def close_panel() -> None:
+            if panel.winfo_ismapped():
+                panel.pack_forget()
+            prev = self._pre_split_geometry.pop(id(owner_win), None)
+            if prev:
+                try:
+                    owner_win.geometry(prev)
+                except Exception:
+                    pass
+
+        def launch_browser(_e: Any = None) -> None:
+            raw_url = url_var.get().strip()
+            if not raw_url:
+                self._info("Enter Website URL", "Type your bank or card website URL (e.g. https://www.chase.com).", parent=owner_win)
+                return
+            try:
+                safe_url = normalize_bank_url(raw_url)
+            except ValueError as exc:
+                self._error("Invalid URL", str(exc), parent=owner_win)
+                return
+            item = state["item"]
+            if item is not None and item.get("website", "") != safe_url:
+                item["website"] = safe_url
+                item["updatedAt"] = now_ms()
+                save_vault(self.data, self.vault_path)
+                self.refresh_all()
+            wx, wy, ww, wh = get_windows_work_area(owner_win)
+            left_w = max(620, int(ww * 0.50))
+            right_w = max(480, ww - left_w)
+            right_x = wx + left_w
+            if id(owner_win) not in self._pre_split_geometry:
+                try:
+                    self._pre_split_geometry[id(owner_win)] = owner_win.geometry()
+                except Exception:
+                    pass
+            try:
+                owner_win.geometry(f"{left_w}x{wh}+{wx}+{wy}")
+            except Exception:
+                pass
+            try:
+                bname = pref_var.get() or "System Default Browser"
+                msg = launch_url_in_preferred_browser(
+                    safe_url,
+                    browser_name=bname,
+                    custom_exe=str(self.data["settings"].get("customBrowserExe", "")),
+                    dock_rect=(right_x, wy, right_w, wh),
+                )
+                self.status_var.set(f"{msg} (Docked right half)")
+                if bname in ("System Default Browser", "Mozilla Firefox", "Custom Browser..."):
+                    owner_win.after(900, lambda: snap_external_foreground_window(owner_win, right_x, wy, right_w, wh))
+            except Exception as exc:
+                self._error("Cannot Open Browser", str(exc), parent=owner_win)
+
+        url_ent.bind_entry("<Return>", launch_browser)
+        self._btn(sph, "✕", close_panel, small=True).pack(side="right")
+        self._btn(sp, "Open Browser Side-by-Side →", launch_browser, primary=True, small=True).pack(fill="x", padx=6, pady=(0, 8))
+        self._btn(
+            sp, "Import Statement File", lambda: self.import_bank_file(target_kind=target_kind, parent=owner_win), small=True
+        ).pack(fill="x", padx=6, pady=(0, 6))
+        self._btn(
+            sp, "Set Default Folder", lambda: self.choose_default_statement_folder(target_kind, parent=owner_win), small=True
+        ).pack(fill="x", padx=6, pady=(0, 6))
+        self._btn(sp, "Restore Window", close_panel, small=True).pack(fill="x", padx=6, pady=(4, 4))
+
+        def open_for(item: dict[str, Any] | None) -> None:
+            state["item"] = item
+            if not panel.winfo_ismapped():
+                panel.pack(side="right", fill="y", padx=(8, 0))
+            if item is not None:
+                lbl = format_card_label(item) if target_kind == "card" else format_account_label(item)
+                acct_lbl.config(text=lbl)
+                url_var.set(item.get("website", ""))
+                if url_var.get().strip():
+                    launch_browser()
+            else:
+                acct_lbl.config(text="Enter Website URL Below")
+                url_var.set("")
+                url_ent.focus_set()
+
+        return {"open": open_for, "close": close_panel}
+
+    def _populate_account_charges_tree(
+        self,
+        tree: ttk.Treeview,
+        txs: list[dict[str, Any]],
+        acct_name_map: dict[str, str],
+        acct_key: str,
+        default_acct_label: str,
+        sort_state: tuple[str, bool],
+        col_labels: dict[str, str],
+        is_card_view: bool = False,
+    ) -> None:
+        tree.delete(*tree.get_children())
+        sym = self._sym()
+        cat_map = {c["id"]: c["name"] for c in self.data["categories"]}
+        sort_col, sort_desc = sort_state
+
+        def cat_label_for(tx: dict[str, Any]) -> str:
+            if is_card_view and tx.get("type") == "card_payment":
+                return "Card Payment"
+            return cat_map.get(tx.get("categoryId", ""), "Misc / General")
+
+        rows_data: list[dict[str, Any]] = []
+        for tx in txs:
+            is_pos = tx.get("type") in ("income", "card_payment")
+            raw_amt = float(tx.get("amount", 0.0))
+            signed_amt = raw_amt if is_pos else -raw_amt
+            sign = "+" if is_pos else "-"
+            acct_lbl = acct_name_map.get(tx.get(acct_key, ""), default_acct_label)
+            cat_lbl = cat_label_for(tx)
+            interim_tag = " [Interim]" if tx.get("verificationStatus") == "interim" else ""
+            rows_data.append(
+                {
+                    "id": tx["id"],
+                    "date": str(tx.get("date", "")),
+                    "merchant": str(tx.get("merchant", "")).lower(),
+                    "merch_disp": f"{tx.get('merchant', '')}{interim_tag}",
+                    "account": acct_lbl.lower(),
+                    "acct_lbl": acct_lbl,
+                    "category": cat_lbl.lower(),
+                    "cat_lbl": cat_lbl,
+                    "amount": signed_amt,
+                    "amt_disp": f"{sign}{format_money(raw_amt, sym)}",
+                    "updatedAt": int(tx.get("updatedAt", 0)),
+                }
+            )
+
+        if sort_col == "date":
+            rows_data.sort(key=lambda r: (r["date"], r["updatedAt"]), reverse=sort_desc)
+        elif sort_col == "amount":
+            rows_data.sort(key=lambda r: (r["amount"], r["date"]), reverse=sort_desc)
+        else:
+            rows_data.sort(key=lambda r: (r[sort_col], r["date"]), reverse=sort_desc)
+
+        self._update_sort_headings(tree, col_labels, sort_col, sort_desc)
+        for r in rows_data:
+            tree.insert(
+                "",
+                "end",
+                iid=r["id"],
+                values=(r["date"], r["merch_disp"], r["acct_lbl"], r["cat_lbl"], r["amt_disp"]),
+            )
+
+    # ------------------------------------------------------------------
+    # ACTION 8: ADD/DEL DEVICES (Wireless Phones, iPads, Tablets on Home Wi-Fi)
+    # ------------------------------------------------------------------
+    def open_devices_window(self) -> None:
+        win, outer = self._create_themed_dialog(
+            "Add / Delete Connected Wireless Devices", 640, 440, modal=False, singleton_key="devices_win"
+        )
+        if getattr(win, "_built", False):
+            self.refresh_all()
+            return
+        setattr(win, "_built", True)
+
+        body = tk.Frame(outer, bg=SURFACE)
+        body.pack(fill="both", expand=True, padx=14, pady=12)
+
+        hdr = tk.Frame(body, bg=SURFACE)
+        hdr.pack(fill="x", pady=(0, 6))
+        tk.Label(hdr, text="Connected Wireless Devices (Home Wi-Fi)", bg=SURFACE, fg=ACCENT, font=self._font(1, bold=True)).pack(
+            side="left"
+        )
+        self._btn(hdr, "+ Add Device", lambda: self.open_add_device_dialog(parent=win), primary=True, small=True).pack(
+            side="right"
+        )
+
+        tk.Label(
+            body,
+            text="Pair Android phones, iPhones, iPads, or tablets to auto-sync privately over your Home Wi-Fi router (zero cloud).",
+            bg=SURFACE,
+            fg=MUTED,
+            wraplength=580,
+            justify="left",
+            font=self._font(-1),
+        ).pack(anchor="w", pady=(0, 8))
+
+        lb = tk.Listbox(
+            body, bg=BG, fg=FG, selectbackground=ACCENT, selectforeground="#ffffff", highlightthickness=0, bd=0, font=self._font(0)
+        )
+        lb.pack(fill="both", expand=True, pady=(0, 10))
+
+        def refresh_devs() -> None:
+            lb.delete(0, tk.END)
+            devs = self.data.get("settings", {}).get("pairedDevices", [])
+            if not devs:
+                lb.insert(tk.END, "No wireless devices paired yet. Click '+ Add Device' above to connect a phone, iPad, or tablet.")
+            else:
+                for d in devs:
+                    lb.insert(
+                        tk.END,
+                        f"• {d.get('name', 'Device')} ({d.get('deviceType', 'Wireless')}) — Last synced: {d.get('lastSyncedAt', 'Never')}",
+                    )
+
+        def remove_dev() -> None:
+            sel = lb.curselection()
+            devs = self.data.get("settings", {}).get("pairedDevices", [])
+            if not sel or int(sel[0]) >= len(devs):
+                self._info("Select a Device", "Click a connected wireless device first.", parent=win)
+                return
+            dev = devs[int(sel[0])]
+            if not self._ask_yesno("Remove Device", f"Disconnect '{dev['name']}' from Home Sync?", warning=True, parent=win):
+                return
+            devs.pop(int(sel[0]))
+            self.data["settings"]["updatedAt"] = now_ms()
+            self.persist(f"Disconnected '{dev['name']}'.")
+
+        foot = tk.Frame(body, bg=SURFACE)
+        foot.pack(fill="x")
+        self._btn(foot, "Remove Selected Device", remove_dev, danger=True, small=True).pack(side="left")
+        self._btn(foot, "Close", win.destroy, small=True).pack(side="right")
+
+        self._register_window_refresher(win, refresh_devs)
+        refresh_devs()
+
+    def open_add_device_dialog(self, parent: tk.Misc | None = None) -> None:
+        if not self.lan_sync.is_running:
+            self.lan_sync.start()
+        code, url = self.lan_sync.generate_pairing_code(ttl_seconds=600)
+        self._refresh_sync_badge()
+
+        win, outer = self._create_themed_dialog("Pair Wireless Device (Home Wi-Fi)", 520, 390, parent=parent)
+        body = tk.Frame(outer, bg=SURFACE)
+        body.pack(fill="both", expand=True, padx=16, pady=12)
+
+        tk.Label(body, text="Connect a Phone, iPad, or Tablet on Home Wi-Fi", bg=SURFACE, fg=FG, font=self._font(2, bold=True)).pack(anchor="w")
+        tk.Label(
+            body,
+            text="Connect your phone or tablet to the SAME Home Wi-Fi router as this computer. Zero internet or cloud servers are used.",
+            bg=SURFACE, fg=MUTED, wraplength=460, justify="left", font=self._font(-1),
+        ).pack(anchor="w", pady=(4, 12))
+
+        info_card = self._card(body, bg=BG, border_color=BORDER, parent_bg=SURFACE)
+        info_card.pack(fill="x", pady=(0, 12))
+        ic = info_card.body
+        tk.Label(ic, text="1. Home Wi-Fi Address:", bg=BG, fg=MUTED, font=self._font(-1)).pack(anchor="w", padx=8, pady=(4, 0))
+        tk.Label(ic, text=url, bg=BG, fg=BORDER, font=self._font(2, bold=True)).pack(anchor="w", padx=8, pady=(0, 8))
+        tk.Label(ic, text="2. 6-Digit Pairing Code (valid 10 minutes):", bg=BG, fg=MUTED, font=self._font(-1)).pack(anchor="w", padx=8)
+        tk.Label(ic, text=f"{code[:3]}  {code[3:]}", bg=BG, fg=ACCENT, font=self._font(10, bold=True)).pack(anchor="w", padx=8, pady=(2, 6))
+
+        tk.Label(
+            body,
+            text="• ClearBudget Android: Open Sync & Devices → Pair with Home Desktop → enter address & code.\n"
+                 "• iPhone / iPad / Tablet: Open the Home Wi-Fi address above on your home network and enter the 6-digit code.",
+            bg=SURFACE, fg=FG, wraplength=460, justify="left", font=self._font(-1),
+        ).pack(anchor="w", pady=(0, 14))
+
+        btns = tk.Frame(body, bg=SURFACE)
+        btns.pack(fill="x")
+        self._btn(
+            btns,
+            "Copy Address & Code",
+            lambda: (self.root.clipboard_clear(), self.root.clipboard_append(f"{url} | Code: {code}"), self.status_var.set("Copied Home Wi-Fi address & code.")),
+            small=True,
+        ).pack(side="left")
+        self._btn(btns, "Done", win.destroy, primary=True, small=True).pack(side="right")
+
+    # ------------------------------------------------------------------
+    # ACTION 9: SYNC DEVICES (Home Wi-Fi Sync, Private Users, Local Files & Backups)
+    # ------------------------------------------------------------------
+    def open_sync_window(self) -> None:
+        win, outer = self._create_themed_dialog(
+            "Sync Devices, Private Users & Local Backups", 860, 560, resizable=True, modal=False, singleton_key="sync_win"
+        )
+        if getattr(win, "_built", False):
+            self.refresh_all()
+            return
+        setattr(win, "_built", True)
+
+        body = tk.Frame(outer, bg=SURFACE)
+        body.pack(fill="both", expand=True, padx=12, pady=10)
+        body.columnconfigure(0, weight=1)
+        body.columnconfigure(1, weight=1)
+        body.rowconfigure(0, weight=1)
+        body.rowconfigure(1, weight=1)
+
+        # Card 1: Home Wi-Fi Auto-Sync
+        c1_wrap = self._card(body, bg=BG, border_color=ACCENT, parent_bg=SURFACE)
+        c1_wrap.grid(row=0, column=0, sticky="nsew", padx=(0, 8), pady=(0, 8))
+        c1 = c1_wrap.body
+        tk.Label(c1, text="1. Home Wi-Fi Auto-Sync", bg=BG, fg=ACCENT, font=self._font(0, bold=True)).pack(anchor="w", padx=6, pady=(2, 4))
+        sync_lbl = tk.Label(c1, text="", bg=BG, fg=MUTED, font=self._font(-1, bold=True), wraplength=370, justify="left")
+        sync_lbl.pack(anchor="w", padx=6, pady=(0, 6))
+
+        auto_var = tk.BooleanVar(value=bool(self.data["settings"].get("autoStartHomeSync", False)))
+
+        def save_auto() -> None:
+            self.data["settings"]["autoStartHomeSync"] = bool(auto_var.get())
+            self.data["settings"]["updatedAt"] = now_ms()
+            save_vault(self.data, self.vault_path)
+
+        tk.Checkbutton(
+            c1, text="Auto-start Home Wi-Fi Sync when ClearBudget opens", variable=auto_var, command=save_auto,
+            bg=BG, fg=FG, selectcolor=SURFACE, activebackground=BG, activeforeground=FG, font=self._font(-1),
+        ).pack(anchor="w", padx=6, pady=(0, 8))
+
+        act_lbl = tk.Label(c1, text="", bg=BG, fg=MUTED, font=self._font(-2), wraplength=370, justify="left")
+        act_lbl.pack(anchor="w", padx=6, pady=(0, 8))
+
+        def toggle_sync() -> None:
+            if self.lan_sync.is_running:
+                self.lan_sync.stop()
+                self.status_var.set("Home Wi-Fi Auto-Sync stopped.")
+            else:
+                url = self.lan_sync.start()
+                self.status_var.set(f"Home Wi-Fi Auto-Sync active at {url}")
+            self._refresh_sync_badge()
+            refresh_sync_win()
+
+        sb = tk.Frame(c1, bg=BG)
+        sb.pack(fill="x", padx=6, side="bottom", pady=(0, 4))
+        self._btn(sb, "Start / Stop Home Sync", toggle_sync, primary=True, small=True).pack(side="left", padx=(0, 6))
+        self._btn(sb, "Add / Del Devices...", self.open_devices_window, small=True).pack(side="left")
+
+        # Card 2: Private Household Users
+        c2_wrap = self._card(body, bg=BG, border_color=CTRL_BORDER, parent_bg=SURFACE)
+        c2_wrap.grid(row=0, column=1, sticky="nsew", pady=(0, 8))
+        c2 = c2_wrap.body
+        c2h = tk.Frame(c2, bg=BG)
+        c2h.pack(fill="x", padx=6, pady=(2, 4))
+        tk.Label(c2h, text="2. Private Household Users", bg=BG, fg=BORDER, font=self._font(0, bold=True)).pack(side="left")
+        self._btn(c2h, "+ Add User", lambda: self.open_add_user_dialog(parent=win, on_done=refresh_sync_win), primary=True, small=True).pack(
+            side="right"
+        )
+        u_lb = tk.Listbox(c2, bg=SURFACE, fg=FG, selectbackground=ACCENT, selectforeground="#ffffff", highlightthickness=0, bd=0, height=5, font=self._font(-1))
+        u_lb.pack(fill="both", expand=True, padx=6, pady=(4, 6))
+
+        def remove_user() -> None:
+            sel = u_lb.curselection()
+            profs = load_profiles(self.vault_dir)
+            if not sel or int(sel[0]) >= len(profs):
+                return
+            prof = profs[int(sel[0])]
+            if not self._ask_yesno("Remove User", f"Remove private user '{prof['username']}'?", warning=True, parent=win):
+                return
+            delete_user_profile(self.vault_dir, prof["id"], delete_vault_file=False)
+            if self.active_profile and self.active_profile["id"] == prof["id"]:
+                self.active_profile = None
+                self.vault_path = get_profile_vault_path(self.vault_dir, None)
+                self.data = load_vault(self.vault_path)
+            self.refresh_all()
+
+        ub = tk.Frame(c2, bg=BG)
+        ub.pack(fill="x", padx=6, pady=(0, 4))
+        self._btn(ub, "Switch User / Lock", self.switch_user_account, small=True).pack(side="left", padx=(0, 6))
+        self._btn(ub, "Remove User", remove_user, danger=True, small=True).pack(side="right")
+
+        # Card 3: Local Files, Offline Backups & Exports (full bottom row)
+        c3_wrap = self._card(body, bg=BG, border_color=CTRL_BORDER, parent_bg=SURFACE)
+        c3_wrap.grid(row=1, column=0, columnspan=2, sticky="nsew")
+        c3 = c3_wrap.body
+        tk.Label(c3, text="3. Local Data Folder, Backups & Exports", bg=BG, fg=FG, font=self._font(0, bold=True)).pack(anchor="w", padx=6, pady=(2, 4))
+        info_lbl = tk.Label(c3, text="", bg=BG, fg=MUTED, justify="left", font=self._font(-1))
+        info_lbl.pack(anchor="w", padx=6, pady=(0, 10))
+
+        b1 = tk.Frame(c3, bg=BG)
+        b1.pack(fill="x", padx=6, pady=(0, 6))
+        self._btn(b1, "Open Data Folder", self.open_vault_folder, small=True).pack(side="left", padx=(0, 6))
+        self._btn(b1, "Backup File...", lambda: self.export_sync_pack_dialog(parent=win), small=True).pack(side="left", padx=(0, 6))
+        self._btn(b1, "Restore File...", lambda: self.import_sync_pack_dialog(parent=win), small=True).pack(side="left", padx=(0, 6))
+        self._btn(b1, "Export All CSV", lambda: self.export_csv_dialog(parent=win), small=True).pack(side="left", padx=(0, 6))
+        self._btn(b1, "Calendar Reminders (.ics)", lambda: self.export_ics_dialog(parent=win), small=True).pack(side="left")
+        self._btn(b1, "Wipe Vault", lambda: self.wipe_vault_dialog(parent=win), danger=True, small=True).pack(side="right")
+
+        def refresh_sync_win() -> None:
+            if self.lan_sync.is_running:
+                sync_lbl.config(text=f"● Active on Home Wi-Fi: {self.lan_sync.lan_url}", fg=ACCENT)
+            else:
+                sync_lbl.config(text="○ Stopped (click Start / Stop Home Sync)", fg=MUTED)
+            logs = self.lan_sync.recent_activity()
+            act_lbl.config(text=logs[-1] if logs else "Ready for private Home Wi-Fi sync.")
+
+            u_lb.delete(0, tk.END)
+            profs = load_profiles(self.vault_dir)
+            if not profs:
+                u_lb.insert(tk.END, "Single-user mode (no login needed).")
+            else:
+                for p in profs:
+                    mark = "  [Signed In]" if (self.active_profile and p["id"] == self.active_profile["id"]) else ""
+                    u_lb.insert(tk.END, f"• {p['username']}{mark}")
+
+            active_txs = [t for t in self.data["transactions"] if not t.get("deletedAt")]
+            rcpt_count = len([r for r in self.data.get("receipts", []) if not r.get("deletedAt")])
+            who = self.active_profile["username"] if self.active_profile else "Default Local User"
+            info_lbl.config(
+                text=(
+                    f"Active User: {who}   ·   Entries: {len(active_txs)}   ·   Saved Receipts: {rcpt_count}\n"
+                    f"Local Data Folder: {self.vault_dir}  (contains Bank Statements & Credit Card Statements folders)"
+                )
+            )
+
+        self._register_window_refresher(win, refresh_sync_win)
+        refresh_sync_win()
+
+    # ------------------------------------------------------------------
+    # ACTION 10: PERSONALIZE (Currency, Computer Name, Trip Tag + SERA Display Theme)
+    # ------------------------------------------------------------------
+    def open_personalize_window(self) -> None:
+        win, outer = self._create_themed_dialog("Personalize — Currency, Device & SERA Display Theme", 760, 690)
+        working = dict(self.prefs)
+        body = tk.Frame(outer, bg=SURFACE)
+        body.pack(fill="both", expand=True, padx=14, pady=10)
+
+        # Device, Currency & Trip Tag row
+        dev_card = self._card(body, bg=BG, border_color=CTRL_BORDER, parent_bg=SURFACE)
+        dev_card.pack(fill="x", pady=(0, 10))
+        dg = dev_card.body
+        dg.columnconfigure(1, weight=1)
+        dg.columnconfigure(3, weight=1)
+
+        dev_name_v = tk.StringVar(value=str(self.data["settings"].get("deviceName", "Home Desktop")))
+        cur_code = self.data["settings"].get("currency", "USD")
+        cur_sym = self.data["settings"].get("currencySymbol", "$").strip()
+        cur_v = tk.StringVar(value=f"{cur_code} ({cur_sym})")
+        trip_v = tk.StringVar(value=str(self.data["settings"].get("activeTripTag", "")))
+
+        tk.Label(dg, text="Computer Name:", bg=BG, fg=MUTED, font=self._font(-1)).grid(row=0, column=0, sticky="w", pady=4, padx=(4, 8))
+        self._entry(dg, dev_name_v, width=20).grid(row=0, column=1, sticky="ew", pady=4, padx=(0, 12))
+
+        tk.Label(dg, text="Currency ($ / € / £):", bg=BG, fg=MUTED, font=self._font(-1)).grid(row=0, column=2, sticky="w", pady=4, padx=(0, 8))
+        self._dropdown(dg, cur_v, [f"{c} ({s.strip()})" for c, s, _ in CURRENCIES], width=18).grid(row=0, column=3, sticky="ew", pady=4, padx=(0, 4))
+
+        tk.Label(dg, text="Active Trip Tag (optional):", bg=BG, fg=MUTED, font=self._font(-1)).grid(row=1, column=0, sticky="w", pady=4, padx=(4, 8))
+        self._entry(dg, trip_v, width=20).grid(row=1, column=1, sticky="ew", pady=4, padx=(0, 12))
+
+        tk.Label(
+            body, text="SERA / ClearPDF Display Personalization (Saved Locally)", bg=SURFACE, fg=FG, font=self._font(1, bold=True)
+        ).pack(anchor="w", pady=(0, 6))
+
+        top_grid = tk.Frame(body, bg=SURFACE)
+        top_grid.pack(fill="x", pady=(0, 8))
+        top_grid.columnconfigure(1, weight=1)
+        top_grid.columnconfigure(3, weight=1)
+
+        preset_v = tk.StringVar(value=working["presetName"])
+        font_v = tk.StringVar(value=working["fontFamily"])
+        size_v = tk.StringVar(value=str(working["baseFontSize"]))
+        weight_v = tk.StringVar(value=working["fontWeightMode"])
+        rad_v = tk.StringVar(value=str(working["buttonCornerRadius"]))
+        card_rad_v = tk.StringVar(value=str(working.get("cardCornerRadius", 14)))
+
+        def on_preset_change(pname: str) -> None:
+            if pname in DISPLAY_PRESETS:
+                working.update(DISPLAY_PRESETS[pname])
+                font_v.set(working["fontFamily"])
+                size_v.set(str(working["baseFontSize"]))
+                weight_v.set(working["fontWeightMode"])
+                rad_v.set(str(working["buttonCornerRadius"]))
+                card_rad_v.set(str(working.get("cardCornerRadius", 14)))
+                refresh_preview()
+
+        tk.Label(top_grid, text="Theme Preset:", bg=SURFACE, fg=MUTED, font=self._font(-1)).grid(row=0, column=0, sticky="w", pady=4, padx=(0, 8))
+        self._dropdown(top_grid, preset_v, list(DISPLAY_PRESETS.keys()), width=20, on_select=on_preset_change).grid(row=0, column=1, sticky="ew", pady=4, padx=(0, 14))
+        tk.Label(top_grid, text="Font Family:", bg=SURFACE, fg=MUTED, font=self._font(-1)).grid(row=0, column=2, sticky="w", pady=4, padx=(0, 8))
+        self._dropdown(top_grid, font_v, FONT_FAMILIES, width=20, on_select=lambda _v: refresh_preview()).grid(row=0, column=3, sticky="ew", pady=4)
+        tk.Label(top_grid, text="Base Font Size (8–14):", bg=SURFACE, fg=MUTED, font=self._font(-1)).grid(row=1, column=0, sticky="w", pady=4, padx=(0, 8))
+        self._dropdown(top_grid, size_v, [str(i) for i in range(8, 15)], width=20, on_select=lambda _v: refresh_preview()).grid(row=1, column=1, sticky="ew", pady=4, padx=(0, 14))
+        tk.Label(top_grid, text="Font Weight:", bg=SURFACE, fg=MUTED, font=self._font(-1)).grid(row=1, column=2, sticky="w", pady=4, padx=(0, 8))
+        self._dropdown(top_grid, weight_v, FONT_WEIGHT_MODES, width=20, on_select=lambda _v: refresh_preview()).grid(row=1, column=3, sticky="ew", pady=4)
+        tk.Label(top_grid, text="Button Oval Radius:", bg=SURFACE, fg=MUTED, font=self._font(-1)).grid(row=2, column=0, sticky="w", pady=4, padx=(0, 8))
+        self._dropdown(top_grid, rad_v, ["6", "10", "14", "16", "18", "20"], width=20, on_select=lambda _v: refresh_preview()).grid(row=2, column=1, sticky="ew", pady=4, padx=(0, 14))
+        tk.Label(top_grid, text="Frame Corner Radius:", bg=SURFACE, fg=MUTED, font=self._font(-1)).grid(row=2, column=2, sticky="w", pady=4, padx=(0, 8))
+        self._dropdown(top_grid, card_rad_v, ["8", "12", "14", "16", "20", "24"], width=20, on_select=lambda _v: refresh_preview()).grid(row=2, column=3, sticky="ew", pady=4)
+
+        color_frame = tk.Frame(body, bg=SURFACE)
+        color_frame.pack(fill="x", pady=(2, 8))
+        color_frame.columnconfigure(1, weight=1)
+        color_frame.columnconfigure(3, weight=1)
+
+        color_specs = [
+            ("windowBg", "Window & Title Bar:"), ("surfaceBg", "Card Surface:"),
+            ("windowBorder", "Continuous Border:"), ("textColor", "Text Color:"),
+            ("standardBtnFill", "Standard Button:"), ("buttonBorderColor", "Button / Input Border:"),
+            ("primaryBtnFill", "Primary Button:"), ("dangerBtnFill", "Danger Button:"),
+        ]
+        swatches: dict[str, tk.Button] = {}
+
+        prev_outer = RoundedCard(body, working, bg=working["windowBg"], border_color=working["windowBorder"], radius=int(working.get("cardCornerRadius", 14)), parent_bg=SURFACE)
+        prev_outer.pack(fill="x", pady=(2, 8))
+        prev_title = tk.Label(prev_outer.body, text="Live SERA Rounded Window, Inputs & Oval Buttons Preview", bg=working["windowBg"], fg=working["textColor"], anchor="w", padx=6, pady=2)
+        prev_title.pack(fill="x")
+        prev_inner = RoundedCard(prev_outer.body, working, bg=working["surfaceBg"], border_color=control_border_for(working), radius=int(working.get("cardCornerRadius", 14)), parent_bg=working["windowBg"])
+        prev_inner.pack(fill="x", padx=4, pady=(2, 4))
+        prev_btns = tk.Frame(prev_inner.body, bg=working["surfaceBg"])
+        prev_btns.pack(fill="x", padx=6, pady=4)
+
+        def refresh_preview(*_args: Any) -> None:
+            working["fontFamily"] = font_v.get()
+            working["baseFontSize"] = int(size_v.get() or 10)
+            working["fontWeightMode"] = weight_v.get()
+            working["buttonCornerRadius"] = int(rad_v.get() or 16)
+            working["cardCornerRadius"] = int(card_rad_v.get() or 14)
+            for k, sw in swatches.items():
+                sw.config(bg=working[k], text=working[k])
+            prev_outer.update_style(bg=working["windowBg"], border_color=working["windowBorder"], radius=working["cardCornerRadius"], parent_bg=SURFACE)
+            prev_title.config(bg=working["windowBg"], fg=working["textColor"], font=make_font(working, 0, True))
+            prev_inner.update_style(bg=working["surfaceBg"], border_color=control_border_for(working), radius=working["cardCornerRadius"], parent_bg=working["windowBg"])
+            prev_btns.config(bg=working["surfaceBg"])
+            for child in prev_btns.winfo_children():
+                child.destroy()
+            OvalButton(prev_btns, "Primary Oval", lambda: None, working, role="primary", small=True, parent_bg=working["surfaceBg"]).pack(side="left", padx=(0, 8))
+            OvalButton(prev_btns, "Standard Oval", lambda: None, working, role="standard", small=True, parent_bg=working["surfaceBg"]).pack(side="left", padx=(0, 8))
+            OvalButton(prev_btns, "Danger Oval", lambda: None, working, role="danger", small=True, parent_bg=working["surfaceBg"]).pack(side="left")
+
+        def pick_color(key: str, label: str) -> None:
+            chosen = colorchooser.askcolor(color=working[key], title=f"Choose {label}", parent=win)
+            if chosen and chosen[1]:
+                working[key] = chosen[1]
+                working["presetName"] = "Custom"
+                preset_v.set("Custom")
+                refresh_preview()
+
+        for idx, (ckey, clbl) in enumerate(color_specs):
+            r, c = divmod(idx, 2)
+            tk.Label(color_frame, text=clbl, bg=SURFACE, fg=MUTED, font=self._font(-1)).grid(row=r, column=c * 2, sticky="w", pady=3, padx=(0, 8))
+            sw = tk.Button(color_frame, text=working[ckey], bg=working[ckey], fg="#ffffff", relief="solid", bd=1, width=14, cursor="hand2", command=lambda k=ckey, l=clbl: pick_color(k, l))
+            sw.grid(row=r, column=c * 2 + 1, sticky="w", pady=3, padx=(0, 14))
+            swatches[ckey] = sw
+
+        refresh_preview()
+
+        def reset_classic() -> None:
+            working.clear()
+            working.update(default_display_prefs())
+            preset_v.set(working["presetName"])
+            font_v.set(working["fontFamily"])
+            size_v.set(str(working["baseFontSize"]))
+            weight_v.set(working["fontWeightMode"])
+            rad_v.set(str(working["buttonCornerRadius"]))
+            card_rad_v.set(str(working.get("cardCornerRadius", 14)))
+            refresh_preview()
+
+        def apply_and_save() -> None:
+            code = cur_v.get().split(" ")[0] if cur_v.get() else "USD"
+            sym = next((s for c, s, _ in CURRENCIES if c == code), "$")
+            self.data["settings"]["deviceName"] = dev_name_v.get().strip() or "Home Desktop"
+            self.data["settings"]["currency"] = code
+            self.data["settings"]["currencySymbol"] = sym
+            self.data["settings"]["activeTripTag"] = trip_v.get().strip()
+            win.destroy()
+            self._apply_display_prefs(working)
+
+        btns = tk.Frame(body, bg=SURFACE)
+        btns.pack(fill="x", side="bottom")
+        self._btn(btns, "Reset to SERA Classic", reset_classic, small=True).pack(side="left")
+        self._btn(btns, "Cancel", win.destroy, small=True).pack(side="left", padx=8)
+        self._btn(btns, "Apply & Save", apply_and_save, primary=True, small=True).pack(side="right")
+
+    # ------------------------------------------------------------------
+    # Bank / Account & Credit Card CRUD + Statement Import + Correlation
+    # ------------------------------------------------------------------
+    def _get_selected_bank(self, allow_fallback: bool = True) -> dict[str, Any] | None:
+        banks = sorted(
+            [b for b in self.data.get("banks", []) if not b.get("deletedAt")],
+            key=lambda b: format_account_label(b).lower(),
+        )
+        if not banks:
+            return None
+        chosen = self.selected_bank_var.get().strip() if hasattr(self, "selected_bank_var") else "All Accounts"
+        if chosen in ("All Accounts", "All Banks"):
+            return banks[0] if allow_fallback else None
+        return next((b for b in banks if format_account_label(b) == chosen or b["name"] == chosen), banks[0] if allow_fallback else None)
+
+    def _get_selected_card(self, allow_fallback: bool = True) -> dict[str, Any] | None:
+        cards = sorted(
+            [c for c in self.data.get("creditCards", []) if not c.get("deletedAt")],
+            key=lambda c: format_card_label(c).lower(),
+        )
+        if not cards:
+            return None
+        chosen = self.selected_card_var.get().strip() if hasattr(self, "selected_card_var") else "All Credit Cards"
+        if chosen == "All Credit Cards":
+            return cards[0] if allow_fallback else None
+        return next((c for c in cards if format_card_label(c) == chosen or c["name"] == chosen), cards[0] if allow_fallback else None)
+
+    def _prompt_pick_account(
+        self, kind: str, items: list[dict[str, Any]], parent: tk.Misc | None = None
+    ) -> dict[str, Any] | None:
+        if len(items) == 1:
+            return items[0]
+        label = "Credit Card" if kind == "card" else "Account"
+        win, outer = self._create_themed_dialog(f"Choose {label}", 440, 210, parent=parent)
+        body = tk.Frame(outer, bg=SURFACE)
+        body.pack(fill="both", expand=True, padx=14, pady=12)
+        tk.Label(
+            body, text=f"Select which {label} to use:", bg=SURFACE, fg=FG, font=self._font(0, bold=True)
+        ).pack(anchor="w", pady=(0, 10))
+        fmt = format_card_label if kind == "card" else format_account_label
+        names = [fmt(x) for x in items]
+        chosen_v = tk.StringVar(value=names[0])
+        self._dropdown(body, chosen_v, names, width=32).pack(fill="x", pady=(0, 14))
+        result: dict[str, Any] = {"item": None}
+
+        def ok() -> None:
+            result["item"] = next((x for x in items if fmt(x) == chosen_v.get()), items[0])
+            win.destroy()
+
+        btns = tk.Frame(body, bg=SURFACE)
+        btns.pack(fill="x")
+        self._btn(btns, "Cancel", win.destroy, small=True).pack(side="left")
+        self._btn(btns, "Continue", ok, primary=True, small=True).pack(side="right")
+        win.protocol("WM_DELETE_WINDOW", win.destroy)
+        self.root.wait_window(win)
+        return result["item"]
+
+    def open_bank_dialog(
+        self,
+        existing: dict[str, Any] | None = None,
+        parent: tk.Misc | None = None,
+        on_saved: Callable[[], None] | None = None,
+    ) -> None:
+        win, outer = self._create_themed_dialog(
+            "Edit Account" if existing else "Add Account (Cash in Hand, Checking, Savings, Debit, Brokerage, CD, IRA, 401K)",
+            540,
+            495,
+            parent=parent,
+        )
+        body = tk.Frame(outer, bg=SURFACE)
+        body.pack(fill="both", expand=True, padx=14, pady=12)
+        body.columnconfigure(1, weight=1)
+
+        atype_v = tk.StringVar(value=str(existing.get("accountType", "Checking")) if existing else "Checking")
+        name_v = tk.StringVar(value=existing.get("name", "") if existing else "")
+        last4_v = tk.StringVar(value=str(existing.get("last4", "")) if existing else "")
+        bal_v = tk.StringVar(value=f"{float(existing.get('anchorBalance', 0.0)):.2f}" if existing else "0.00")
+        bdate_v = tk.StringVar(value=str(existing.get("anchorDate", "")) if existing else "")
+        addr_v = tk.StringVar(value=existing.get("address", "") if existing else "")
+        phone_v = tk.StringVar(value=existing.get("phone", "") if existing else "")
+        email_v = tk.StringVar(value=existing.get("email", "") if existing else "")
+        web_v = tk.StringVar(value=existing.get("website", "") if existing else "")
+
+        tk.Label(body, text="Account Type:", bg=SURFACE, fg=MUTED, font=self._font(-1)).grid(row=0, column=0, sticky="w", pady=4, padx=(0, 10))
+        self._dropdown(body, atype_v, list(ACCOUNT_TYPES), width=28).grid(row=0, column=1, sticky="ew", pady=4)
+
+        specs = [
+            ("Institution / Account Name:", name_v),
+            ("Last 4 Digits (XXXX):", last4_v),
+            (f"Starting Balance ({self._sym().strip()}):", bal_v),
+            ("Balance As-Of Date (YYYY-MM-DD, opt):", bdate_v),
+            ("Address:", addr_v),
+            ("Phone:", phone_v),
+            ("Email:", email_v),
+            ("Website (Online Banking):", web_v),
+        ]
+        entries: list[RoundedEntry] = []
+        for idx, (lbl, var) in enumerate(specs, start=1):
+            tk.Label(body, text=lbl, bg=SURFACE, fg=MUTED, font=self._font(-1)).grid(row=idx, column=0, sticky="w", pady=4, padx=(0, 10))
+            ent = self._entry(body, var, width=28)
+            ent.grid(row=idx, column=1, sticky="ew", pady=4)
+            entries.append(ent)
+
+        def save_bank(_e: Any = None) -> None:
+            bname = name_v.get().strip() or atype_v.get().strip()
+            last4 = re.sub(r"\D", "", last4_v.get().strip())[-4:]
+            try:
+                safe_url = normalize_bank_url(web_v.get())
+                abal = round_money(float(bal_v.get().replace("$", "").replace("€", "").replace(",", "").strip() or 0.0))
+                adate = bdate_v.get().strip()
+                if adate:
+                    dt.date.fromisoformat(adate)
+            except ValueError as exc:
+                self._error("Invalid Input", str(exc), parent=win)
+                return
+
+            now = now_ms()
+            payload = {
+                "accountType": atype_v.get().strip() or "Checking",
+                "name": bname,
+                "last4": last4,
+                "anchorBalance": abal,
+                "anchorDate": adate,
+                "address": addr_v.get().strip(),
+                "phone": phone_v.get().strip(),
+                "email": email_v.get().strip(),
+                "website": safe_url,
+                "updatedAt": now,
+                "deviceId": self.data["settings"]["deviceId"],
+            }
+            if existing is not None:
+                existing.update(payload)
+                saved_obj = existing
+            else:
+                payload["id"] = generate_id("bank")
+                payload["lastImportedAt"] = ""
+                self.data.setdefault("banks", []).append(payload)
+                saved_obj = payload
+            if hasattr(self, "selected_bank_var"):
+                self.selected_bank_var.set(format_account_label(saved_obj))
+            win.destroy()
+            self.persist(f"Saved account '{format_account_label(saved_obj)}' locally.")
+            if callable(on_saved):
+                on_saved()
+
+        for ent in entries:
+            ent.bind_entry("<Return>", save_bank)
+        btns = tk.Frame(body, bg=SURFACE)
+        btns.grid(row=len(specs) + 1, column=0, columnspan=2, sticky="ew", pady=(12, 0))
+        self._btn(btns, "Cancel", win.destroy, small=True).pack(side="left")
+        self._btn(btns, "Save Account", save_bank, primary=True, small=True).pack(side="right")
+        entries[0].focus_set()
+
+    def edit_selected_bank(self, parent: tk.Misc | None = None) -> None:
+        banks = sorted([b for b in self.data.get("banks", []) if not b.get("deletedAt")], key=lambda b: format_account_label(b).lower())
+        if not banks:
+            self._info("No Accounts", "Click '+ Add Account' first.", parent=parent)
+            return
+        bank = self._get_selected_bank(allow_fallback=False) or self._prompt_pick_account("bank", banks, parent=parent)
+        if bank:
+            self.open_bank_dialog(existing=bank, parent=parent)
+
+    def delete_selected_bank(self, parent: tk.Misc | None = None) -> None:
+        banks = sorted([b for b in self.data.get("banks", []) if not b.get("deletedAt")], key=lambda b: format_account_label(b).lower())
+        if not banks:
+            return
+        bank = self._get_selected_bank(allow_fallback=False) or self._prompt_pick_account("bank", banks, parent=parent)
+        if not bank:
+            return
+        if not self._ask_yesno("Delete Account", f"Remove '{format_account_label(bank)}'?", warning=True, parent=parent):
+            return
+        now = now_ms()
+        bank["deletedAt"] = now
+        bank["updatedAt"] = now
+        self.persist(f"Removed '{format_account_label(bank)}'.")
+
+    def open_credit_card_dialog(
+        self, existing: dict[str, Any] | None = None, parent: tk.Misc | None = None
+    ) -> None:
+        win, outer = self._create_themed_dialog(
+            "Edit Credit Card" if existing else "Add Credit Card", 540, 560, parent=parent
+        )
+        body = tk.Frame(outer, bg=SURFACE)
+        body.pack(fill="both", expand=True, padx=14, pady=12)
+        body.columnconfigure(1, weight=1)
+
+        name_v = tk.StringVar(value=existing.get("name", "") if existing else "")
+        last4_v = tk.StringVar(value=str(existing.get("last4", "")) if existing else "")
+        close_v = tk.StringVar(value=str(existing.get("closingDate", "")) if existing else "")
+        cdays_v = tk.StringVar(value=str(existing.get("cycleDays", "")) if (existing and existing.get("cycleDays")) else "")
+        carry_v = tk.StringVar(value=str(existing.get("carryoverBalance", 0.0)) if existing else "0.00")
+        limit_v = tk.StringVar(value=str(existing.get("creditLimit", 0.0)) if existing else "0.00")
+        apr_v = tk.StringVar(value=str(existing.get("apr", 0.0)) if existing else "0.00")
+        addr_v = tk.StringVar(value=existing.get("address", "") if existing else "")
+        phone_v = tk.StringVar(value=existing.get("phone", "") if existing else "")
+        email_v = tk.StringVar(value=existing.get("email", "") if existing else "")
+        web_v = tk.StringVar(value=existing.get("website", "") if existing else "")
+
+        specs = [
+            ("Credit Card Name:", name_v),
+            ("Last 4 Digits (XXXX):", last4_v),
+            ("Closing Date (YYYY-MM-DD):", close_v),
+            ("Cycle Length in Days (optional, e.g. 30):", cdays_v),
+            (f"Carryover Balance ({self._sym().strip()}):", carry_v),
+            (f"Credit Limit ({self._sym().strip()}, optional):", limit_v),
+            ("Interest Rate / APR %:", apr_v),
+            ("Address:", addr_v),
+            ("Phone Number:", phone_v),
+            ("Email:", email_v),
+            ("Website:", web_v),
+        ]
+        entries: list[RoundedEntry] = []
+        for idx, (lbl, var) in enumerate(specs):
+            tk.Label(body, text=lbl, bg=SURFACE, fg=MUTED, font=self._font(-1)).grid(row=idx, column=0, sticky="w", pady=3, padx=(0, 10))
+            ent = self._entry(body, var, width=26)
+            ent.grid(row=idx, column=1, sticky="ew", pady=3)
+            entries.append(ent)
+
+        def save_card(_e: Any = None) -> None:
+            cname = name_v.get().strip()
+            if not cname:
+                self._error("Missing Card Name", "Please enter the credit card name.", parent=win)
+                return
+            last4 = re.sub(r"\D", "", last4_v.get().strip())[-4:]
+            try:
+                safe_url = normalize_bank_url(web_v.get())
+                c_date = close_v.get().strip()
+                if c_date:
+                    dt.date.fromisoformat(c_date)
+                c_days = int(cdays_v.get().strip()) if cdays_v.get().strip() else 0
+                carry = round_money(max(0.0, float(carry_v.get() or 0.0)))
+                lim = round_money(max(0.0, float(limit_v.get() or 0.0)))
+                apr = round(max(0.0, float(apr_v.get() or 0.0)), 2)
+            except ValueError as exc:
+                self._error("Invalid Input", str(exc), parent=win)
+                return
+
+            now = now_ms()
+            payload = {
+                "name": cname,
+                "last4": last4,
+                "closingDate": c_date,
+                "cycleDays": c_days,
+                "carryoverBalance": carry,
+                "creditLimit": lim,
+                "apr": apr,
+                "address": addr_v.get().strip(),
+                "phone": phone_v.get().strip(),
+                "email": email_v.get().strip(),
+                "website": safe_url,
+                "updatedAt": now,
+                "deviceId": self.data["settings"]["deviceId"],
+            }
+            if existing is not None:
+                existing.update(payload)
+                saved_obj = existing
+            else:
+                payload["id"] = generate_id("cc")
+                self.data.setdefault("creditCards", []).append(payload)
+                saved_obj = payload
+            if hasattr(self, "selected_card_var"):
+                self.selected_card_var.set(format_card_label(saved_obj))
+            win.destroy()
+            self.persist(f"Saved credit card '{format_card_label(saved_obj)}' locally.")
+
+        for ent in entries:
+            ent.bind_entry("<Return>", save_card)
+        btns = tk.Frame(body, bg=SURFACE)
+        btns.grid(row=len(specs), column=0, columnspan=2, sticky="ew", pady=(10, 0))
+        self._btn(btns, "Cancel", win.destroy, small=True).pack(side="left")
+        self._btn(btns, "Save Credit Card", save_card, primary=True, small=True).pack(side="right")
+        entries[0].focus_set()
+
+    def edit_selected_card(self, parent: tk.Misc | None = None) -> None:
+        cards = sorted([c for c in self.data.get("creditCards", []) if not c.get("deletedAt")], key=lambda c: format_card_label(c).lower())
+        if not cards:
+            self._info("No Credit Cards", "Click '+ Add Card' first.", parent=parent)
+            return
+        card = self._get_selected_card(allow_fallback=False) or self._prompt_pick_account("card", cards, parent=parent)
+        if card:
+            self.open_credit_card_dialog(existing=card, parent=parent)
+
+    def delete_selected_card(self, parent: tk.Misc | None = None) -> None:
+        cards = sorted([c for c in self.data.get("creditCards", []) if not c.get("deletedAt")], key=lambda c: format_card_label(c).lower())
+        if not cards:
+            return
+        card = self._get_selected_card(allow_fallback=False) or self._prompt_pick_account("card", cards, parent=parent)
+        if not card:
+            return
+        if not self._ask_yesno("Delete Credit Card", f"Remove '{format_card_label(card)}'?", warning=True, parent=parent):
+            return
+        now = now_ms()
+        card["deletedAt"] = now
+        card["updatedAt"] = now
+        self.persist(f"Removed '{format_card_label(card)}'.")
+
+    def log_selected_card_payment(self, parent: tk.Misc | None = None) -> None:
+        cards = sorted([c for c in self.data.get("creditCards", []) if not c.get("deletedAt")], key=lambda c: format_card_label(c).lower())
+        if not cards:
+            self._info("No Credit Card", "Click '+ Add Card' first.", parent=parent)
+            return
+        card = self._get_selected_card(allow_fallback=False) or self._prompt_pick_account("card", cards, parent=parent)
+        if not card:
+            return
+        cc_sum = compute_credit_card_summary(self.data)
+        row = next((r for r in cc_sum["rows"] if r["card"]["id"] == card["id"]), None)
+        cur_bal = row["currentBalance"] if row else 0.0
+        pay = self._ask_float(
+            "Log Credit Card Payment",
+            f"Payment amount toward '{format_card_label(card)}'\n(Current debt: {format_money(cur_bal, self._sym())}):",
+            initial=cur_bal if cur_bal > 0 else 100.0,
+            min_val=0.01,
+            parent=parent,
+        )
+        if pay is None:
+            return
+        amt = round_money(pay)
+        now = now_ms()
+        self.data["transactions"].insert(
+            0,
+            {
+                "id": generate_id("tx"),
+                "date": today_iso(),
+                "merchant": f"Payment — {format_card_label(card)}",
+                "amount": amt,
+                "type": "card_payment",
+                "categoryId": "cat_other",
+                "creditCardId": card["id"],
+                "verificationStatus": "verified",
+                "paidByMemberId": "member_primary",
+                "splitMode": "personal",
+                "note": "Credit card payment",
+                "updatedAt": now,
+                "deviceId": self.data["settings"]["deviceId"],
+            },
+        )
+        self.persist(f"Logged {format_money(amt, self._sym())} payment toward '{format_card_label(card)}'.")
+
+    # ------------------------------------------------------------------
+    # Statement Import (Check For Files) + Interim Correlation + Move + Clear All
+    # ------------------------------------------------------------------
+    def open_statement_folder(self, kind: str = "bank") -> None:
+        self.statement_folders = get_statement_folders(self.vault_dir, self.data.get("settings"))
+        target_dir = self.statement_folders.get(kind, self.statement_folders["base"])
+        target_dir.mkdir(parents=True, exist_ok=True)
+        if hasattr(os, "startfile"):
+            os.startfile(str(target_dir))  # type: ignore[attr-defined]
+        self.status_var.set(f"Opened folder: {target_dir}")
+
+    def choose_default_statement_folder(self, kind: str = "bank", parent: tk.Misc | None = None) -> None:
+        self.statement_folders = get_statement_folders(self.vault_dir, self.data.get("settings"))
+        cur_dir = self.statement_folders.get(kind, self.statement_folders["base"])
+        label = "Credit Card Statements" if kind == "card" else "Bank Statements"
+        chosen = filedialog.askdirectory(
+            parent=parent or self.root,
+            initialdir=str(cur_dir),
+            title=f"Select Default Folder for {label}",
+        )
+        if not chosen:
+            return
+        setting_key = "cardStatementsDir" if kind == "card" else "bankStatementsDir"
+        self.data.setdefault("settings", {})[setting_key] = str(Path(chosen))
+        self.statement_folders = get_statement_folders(self.vault_dir, self.data.get("settings"))
+        self.persist(f"Default {label} folder set to: {chosen}")
+        self._info(
+            "Default Folder Saved",
+            f"Default {label} folder is now:\n{chosen}\n\n"
+            f"Click 'Import Statement File' whenever you want to pick a statement file from this folder and click Open to load it into ClearBudget.",
+            parent=parent,
+        )
+
+    def import_bank_file(
+        self, preset_path: Path | None = None, target_kind: str | None = None, parent: tk.Misc | None = None
+    ) -> None:
+        self.statement_folders = get_statement_folders(self.vault_dir, self.data.get("settings"))
+        target_bank = None
+        target_card = None
+        if target_kind == "bank":
+            banks = sorted([b for b in self.data.get("banks", []) if not b.get("deletedAt")], key=lambda b: format_account_label(b).lower())
+            if not banks:
+                self._info("Add an Account First", "Click '+ Add Account' first so imported statement activity attaches to that account.", parent=parent)
+                return
+            target_bank = self._get_selected_bank(allow_fallback=False) or self._prompt_pick_account("bank", banks, parent=parent)
+            if not target_bank:
+                return
+            if hasattr(self, "selected_bank_var"):
+                self.selected_bank_var.set(format_account_label(target_bank))
+                self.refresh_all()
+        elif target_kind == "card":
+            cards = sorted([c for c in self.data.get("creditCards", []) if not c.get("deletedAt")], key=lambda c: format_card_label(c).lower())
+            if not cards:
+                self._info("Add a Credit Card First", "Click '+ Add Card' first so imported charges attach to that credit card.", parent=parent)
+                return
+            target_card = self._get_selected_card(allow_fallback=False) or self._prompt_pick_account("card", cards, parent=parent)
+            if not target_card:
+                return
+            if hasattr(self, "selected_card_var"):
+                self.selected_card_var.set(format_card_label(target_card))
+                self.refresh_all()
+
+        title_target = (
+            f" for {format_card_label(target_card)}"
+            if target_card
+            else (f" for {format_account_label(target_bank)}" if target_bank else "")
+        )
+        default_dir = (
+            self.statement_folders["card"]
+            if target_kind == "card"
+            else (self.statement_folders["bank"] if target_kind == "bank" else self.statement_folders["base"])
+        )
+        if preset_path is not None:
+            selected_paths = [str(preset_path)]
+        else:
+            picked = filedialog.askopenfilenames(
+                parent=parent or self.root,
+                initialdir=str(default_dir),
+                title=f"Select Statement File(s) to Import (CSV, OFX, QFX){title_target}",
+                filetypes=[("Statement Files (CSV, OFX, QFX)", "*.csv *.ofx *.qfx *.txt"), ("All Files", "*.*")],
+            )
+            if isinstance(picked, str):
+                selected_paths = list(self.root.tk.splitlist(picked)) if picked.strip() else []
+            else:
+                selected_paths = [str(p) for p in picked if str(p).strip()]
+        if not selected_paths:
+            return
+
+        for fpath in selected_paths:
+            self._import_single_statement_file(Path(fpath), target_bank=target_bank, target_card=target_card, parent=parent)
+
+    def _import_single_statement_file(
+        self,
+        file_path: Path,
+        target_bank: dict[str, Any] | None = None,
+        target_card: dict[str, Any] | None = None,
+        parent: tk.Misc | None = None,
+    ) -> None:
+        fpath = str(file_path)
+        title_target = (
+            f" for {format_card_label(target_card)}"
+            if target_card
+            else (f" for {format_account_label(target_bank)}" if target_bank else "")
+        )
+        if file_path.suffix.lower() == ".pdf":
+            self._info(
+                "PDF Statement Selected",
+                f"{file_path.name} is a PDF file.\n\n"
+                "ClearBudget currently imports CSV, OFX, and QFX statement files.\n"
+                "Tip: On your bank or credit card website (e.g. chase.com), click the Download icon on Account Activity and choose 'Spreadsheet (Excel, CSV)'.",
+                parent=parent,
+            )
+            return
+        rows = parse_bank_statement_file(
+            file_path,
+            self.data["rules"],
+            self.data["categories"],
+            self.data["transactions"],
+            is_credit_card=bool(target_card),
+            target_card_id=target_card["id"] if target_card else "",
+            target_bank_id=target_bank["id"] if target_bank else "",
+        )
+        if not rows:
+            self._info("No Rows Found", "Could not find recognizable Date, Business, and Amount rows in this file.", parent=parent)
+            return
+
+        correlate_rows = [r for r in rows if not r["isDuplicate"] and r.get("correlatesInterimTxId")]
+        new_rows = [r for r in rows if not r["isDuplicate"] and not r.get("correlatesInterimTxId")]
+        relink_rows = []
+        for r in rows:
+            if not r["isDuplicate"] or not r.get("matchedTxId"):
+                continue
+            if target_card and r.get("matchedCardId") != target_card["id"]:
+                relink_rows.append(r)
+            elif target_bank and (r.get("matchedBankId") != target_bank["id"] or r.get("matchedCardId")):
+                relink_rows.append(r)
+
+        dups_skipped = len(rows) - len(new_rows) - len(correlate_rows) - len(relink_rows)
+        if not new_rows and not correlate_rows and not relink_rows:
+            self._info("Already Imported", f"All {len(rows)} rows in {Path(fpath).name} are already loaded.", parent=parent)
+            return
+
+        sym = self._sym()
+        preview_src = correlate_rows + new_rows + relink_rows
+        sample_lines = []
+        for r in preview_src[:3]:
+            sgn = "+" if r["type"] == "income" else "-"
+            tag = " [Verifies Interim ✓]" if r.get("correlatesInterimTxId") else ""
+            sample_lines.append(f"  {r['date']} · {r['merchant'][:28]} ({sgn}{format_money(r['amount'], sym)}){tag}")
+        corr_line = f"• {len(correlate_rows)} Interim Expense(s) matched & will be VERIFIED ✓\n" if correlate_rows else ""
+        relink_line = f"• {len(relink_rows)} previously imported entries will be linked here\n" if relink_rows else ""
+        if not self._ask_yesno(
+            "Confirm Statement Import",
+            f"File: {Path(fpath).name}\n\n"
+            f"• {len(new_rows)} new entries ready to import\n"
+            f"{corr_line}{relink_line}"
+            f"• {dups_skipped} duplicates skipped\n\n"
+            f"Preview:\n" + "\n".join(sample_lines) + "\n\nProceed now?",
+            parent=parent,
+        ):
+            return
+
+        now = now_ms()
+        dev_id = self.data["settings"]["deviceId"]
+        tx_by_id = {t["id"]: t for t in self.data["transactions"]}
+        verified_count = 0
+        for r in correlate_rows:
+            tx = tx_by_id.get(r["correlatesInterimTxId"])
+            if not tx:
+                continue
+            tx["date"] = r["date"]
+            tx["importHash"] = r["importHash"]
+            tx["verificationStatus"] = "verified"
+            tx["verifiedAt"] = today_iso()
+            tx["verifiedSource"] = Path(fpath).name
+            if target_card:
+                tx["creditCardId"] = target_card["id"]
+                tx["bankId"] = ""
+            elif target_bank:
+                tx["bankId"] = target_bank["id"]
+                tx["creditCardId"] = ""
+            prev_note = str(tx.get("note", "")).strip()
+            tx["note"] = f"{prev_note} · Verified ✓" if prev_note and "Verified" not in prev_note else f"Verified from {Path(fpath).name}"
+            tx["updatedAt"] = now
+            verified_count += 1
+
+        for r in relink_rows:
+            tx = tx_by_id.get(r["matchedTxId"])
+            if not tx:
+                continue
+            tx_type = "card_payment" if (target_card and r["type"] == "income") else r["type"]
+            tx["type"] = tx_type
+            tx["categoryId"] = r["categoryId"]
+            tx["creditCardId"] = target_card["id"] if target_card else ""
+            tx["bankId"] = target_bank["id"] if target_bank else ""
+            tx["verificationStatus"] = "verified"
+            tx["updatedAt"] = now
+
+        for r in new_rows:
+            tx_type = "card_payment" if (target_card and r["type"] == "income") else r["type"]
+            self.data["transactions"].insert(
+                0,
+                {
+                    "id": generate_id("tx"),
+                    "date": r["date"],
+                    "merchant": r["merchant"],
+                    "amount": r["amount"],
+                    "type": tx_type,
+                    "categoryId": r["categoryId"],
+                    "creditCardId": target_card["id"] if target_card else "",
+                    "bankId": target_bank["id"] if target_bank else "",
+                    "verificationStatus": "verified",
+                    "paidByMemberId": "member_primary",
+                    "splitMode": "personal",
+                    "note": f"Imported from {Path(fpath).name}",
+                    "importHash": r["importHash"],
+                    "updatedAt": now,
+                    "deviceId": dev_id,
+                },
+            )
+        if target_bank is not None:
+            target_bank["lastImportedAt"] = today_iso()
+            target_bank["updatedAt"] = now
+        self.persist(
+            f"Loaded {len(new_rows)} new, verified {verified_count} interim, linked {len(relink_rows)}{title_target} ({dups_skipped} skipped)."
+        )
+        self._info(
+            "Statement Imported",
+            f"File: {Path(fpath).name}\n\n"
+            f"• {len(new_rows)} new entries loaded\n"
+            f"• {verified_count} interim expense(s) verified ✓\n"
+            f"• {len(relink_rows)} existing entries linked\n"
+            f"• {dups_skipped} duplicates skipped",
+            parent=parent,
+        )
+
+    def _recategorize_from_tree(self, tree: ttk.Treeview, parent: tk.Misc | None = None) -> None:
+        sel = tree.selection()
+        if not sel:
+            self._info("Select an Entry", "Click a transaction row first.", parent=parent)
+            return
+        tx = next((t for t in self.data["transactions"] if t["id"] == sel[0]), None)
+        if not tx:
+            return
+        cats = sorted(
+            [c for c in self.data["categories"] if not c.get("deletedAt") and c["kind"] == ("income" if tx["type"] == "income" else "expense")],
+            key=lambda c: str(c["name"]).lower(),
+        )
+        if not cats:
+            return
+        win, outer = self._create_themed_dialog("Recategorize Entry", 420, 220, parent=parent)
+        body = tk.Frame(outer, bg=SURFACE)
+        body.pack(fill="both", expand=True, padx=14, pady=12)
+        tk.Label(body, text=f"Category for '{tx['merchant']}':", bg=SURFACE, fg=FG, font=self._font(0, bold=True)).pack(anchor="w", pady=(0, 8))
+        cat_names = [c["name"] for c in cats]
+        chosen_v = tk.StringVar(value=cat_names[0])
+        self._dropdown(body, chosen_v, cat_names, width=30).pack(fill="x", pady=(0, 10))
+        learn_v = tk.BooleanVar(value=True)
+        tk.Checkbutton(
+            body, text="Remember this category for future imports", variable=learn_v,
+            bg=SURFACE, fg=FG, selectcolor=BG, activebackground=SURFACE, activeforeground=FG, font=self._font(-1),
+        ).pack(anchor="w", pady=(0, 12))
+
+        def apply_cat() -> None:
+            chosen = next((c for c in cats if c["name"] == chosen_v.get()), cats[0])
+            now = now_ms()
+            tx["categoryId"] = chosen["id"]
+            tx["updatedAt"] = now
+            if learn_v.get():
+                pat = tx["merchant"].strip().lower()
+                if not any(not r.get("deletedAt") and r["pattern"].lower() == pat for r in self.data["rules"]):
+                    self.data["rules"].insert(
+                        0,
+                        {"id": generate_id("rule"), "pattern": pat, "categoryId": chosen["id"], "learned": True, "updatedAt": now, "deviceId": self.data["settings"]["deviceId"]},
+                    )
+            win.destroy()
+            self.persist(f"Updated '{tx['merchant']}' → {chosen['name']}.")
+
+        btns = tk.Frame(body, bg=SURFACE)
+        btns.pack(fill="x")
+        self._btn(btns, "Cancel", win.destroy, small=True).pack(side="left")
+        self._btn(btns, "Save", apply_cat, primary=True, small=True).pack(side="right")
+
+    def move_entries_to_destination(
+        self,
+        tree: ttk.Treeview,
+        source_view: str,
+        dest_kind: str,
+        parent: tk.Misc | None = None,
+    ) -> None:
+        """
+        Moves the selected entry (or all entries in the currently viewed card/account scope)
+        to a chosen Debit, Credit Card (CC), Bank (Checking/Savings/CD), or Brokerage account.
+        """
+        dk = dest_kind.strip().lower()
+        all_banks = sorted(
+            [b for b in self.data.get("banks", []) if not b.get("deletedAt")],
+            key=lambda b: format_account_label(b).lower(),
+        )
+        all_cards = sorted(
+            [c for c in self.data.get("creditCards", []) if not c.get("deletedAt")],
+            key=lambda c: format_card_label(c).lower(),
+        )
+
+        if dk == "cc":
+            candidates = all_cards
+            if not candidates:
+                self._info("No Credit Card", "Add a Credit Card first (in Settings → Accounts & Cards or View CC).", parent=parent)
+                return
+            target = self._prompt_pick_account("card", candidates, parent=parent)
+            if not target:
+                return
+            target_label = format_card_label(target)
+        elif dk == "debit":
+            candidates = [b for b in all_banks if str(b.get("accountType", "")).strip().lower() == "debit"]
+            if not candidates:
+                self._info(
+                    "No Debit Account",
+                    "No Debit account found. Add one with Account Type 'Debit' in Settings → Accounts & Cards (or + Add Account).",
+                    parent=parent,
+                )
+                return
+            target = self._prompt_pick_account("bank", candidates, parent=parent)
+            if not target:
+                return
+            target_label = format_account_label(target)
+        elif dk == "brokerage":
+            candidates = [
+                b for b in all_banks if str(b.get("accountType", "")).strip().lower() in ("brokerage", "ira", "401k")
+            ]
+            candidates.sort(
+                key=lambda b: (0 if str(b.get("accountType", "")).strip().lower() == "brokerage" else 1, format_account_label(b).lower())
+            )
+            if not candidates:
+                self._info(
+                    "No Brokerage Account",
+                    "No Brokerage account found. Add one with Account Type 'Brokerage' in Settings → Accounts & Cards (or + Add Account).",
+                    parent=parent,
+                )
+                return
+            target = self._prompt_pick_account("bank", candidates, parent=parent)
+            if not target:
+                return
+            target_label = format_account_label(target)
+        else:  # "bank" -> Checking / Savings / CD
+            candidates = [
+                b for b in all_banks if str(b.get("accountType", "")).strip().lower() in ("checking", "savings", "cd", "")
+            ]
+            if not candidates:
+                candidates = all_banks
+            if not candidates:
+                self._info(
+                    "No Bank Account",
+                    "Add a Bank Account (Checking / Savings / CD) first in Settings → Accounts & Cards (or + Add Account).",
+                    parent=parent,
+                )
+                return
+            target = self._prompt_pick_account("bank", candidates, parent=parent)
+            if not target:
+                return
+            target_label = format_account_label(target)
+
+        def _apply_move(tx: dict[str, Any], ts: int) -> None:
+            if dk == "cc":
+                tx["bankId"] = ""
+                tx["creditCardId"] = target["id"]
+                if tx.get("type") == "expense":
+                    tx["paymentMethod"] = "credit"
+            else:
+                tx["creditCardId"] = ""
+                tx["bankId"] = target["id"]
+                if tx.get("type") == "card_payment":
+                    tx["type"] = "income"
+                if dk == "debit" or tx.get("paymentMethod") == "credit":
+                    tx["paymentMethod"] = "debit"
+            tx["updatedAt"] = ts
+
+        sel = tree.selection()
+        now = now_ms()
+        if sel:
+            for t in self.data["transactions"]:
+                if t["id"] == sel[0]:
+                    _apply_move(t, now)
+                    self.persist(f"Moved '{t['merchant']}' to '{target_label}'.")
+                    return
+            return
+
+        # No single row selected -> confirm bulk move for current view scope
+        if source_view == "card":
+            chosen_card = self._get_selected_card(allow_fallback=False)
+            scope = format_card_label(chosen_card) if chosen_card else "ALL Credit Cards"
+            if not self._ask_yesno("Move All Entries", f"Move ALL entries under {scope} to '{target_label}'?", parent=parent):
+                return
+            card_ids = {c["id"] for c in all_cards}
+            moved = 0
+            for t in self.data["transactions"]:
+                if t.get("deletedAt"):
+                    continue
+                if chosen_card and t.get("creditCardId") != chosen_card["id"]:
+                    continue
+                if not chosen_card and t.get("creditCardId") not in card_ids:
+                    continue
+                if dk == "cc" and t.get("creditCardId") == target["id"]:
+                    continue
+                _apply_move(t, now)
+                moved += 1
+            self.persist(f"Moved {moved} entries to '{target_label}'.")
+        else:
+            chosen_bank = self._get_selected_bank(allow_fallback=False)
+            scope = format_account_label(chosen_bank) if chosen_bank else "ALL Accounts"
+            if not self._ask_yesno("Move All Entries", f"Move ALL entries under {scope} to '{target_label}'?", parent=parent):
+                return
+            bank_ids = {b["id"] for b in all_banks}
+            moved = 0
+            for t in self.data["transactions"]:
+                if t.get("deletedAt") or t.get("creditCardId"):
+                    continue
+                if chosen_bank and t.get("bankId") != chosen_bank["id"]:
+                    continue
+                if not chosen_bank and t.get("bankId") not in bank_ids:
+                    continue
+                if dk != "cc" and t.get("bankId") == target["id"]:
+                    continue
+                _apply_move(t, now)
+                moved += 1
+            self.persist(f"Moved {moved} entries to '{target_label}'.")
+
+    def move_bank_charge_to_card(self, tree: ttk.Treeview, parent: tk.Misc | None = None) -> None:
+        self.move_entries_to_destination(tree, "bank", "cc", parent=parent)
+
+    def move_card_charge_to_bank(self, tree: ttk.Treeview, parent: tk.Misc | None = None) -> None:
+        self.move_entries_to_destination(tree, "card", "bank", parent=parent)
+
+    def clear_all_transactions(self, confirm: bool = True, parent: tk.Misc | None = None) -> None:
+        targets = list(self._last_filtered_txs) if self._last_filtered_txs else [t for t in self.data["transactions"] if not t.get("deletedAt")]
+        if not targets:
+            self._info("Nothing to Clear", "No transactions are currently displayed.", parent=parent)
+            return
+        if confirm and not self._ask_yesno(
+            "Clear All Displayed Transactions",
+            f"Clear all {len(targets)} displayed transaction(s)?\n\nYou can re-import your downloaded CSV/OFX files anytime.",
+            warning=True,
+            parent=parent,
+        ):
+            return
+        now = now_ms()
+        target_ids = {t["id"] for t in targets}
+        for t in self.data["transactions"]:
+            if not t.get("deletedAt") and t["id"] in target_ids:
+                t["deletedAt"] = now
+                t["updatedAt"] = now
+        self.persist(f"Cleared {len(target_ids)} transactions.")
+
+    def clear_all_card_charges(self, confirm: bool = True, parent: tk.Misc | None = None) -> None:
+        card_ids = {c["id"] for c in self.data.get("creditCards", []) if not c.get("deletedAt")}
+        chosen_card = self._get_selected_card(allow_fallback=False)
+        scope = format_card_label(chosen_card) if chosen_card else "ALL Credit Cards"
+        targets = [
+            t for t in self.data["transactions"]
+            if not t.get("deletedAt")
+            and ((chosen_card and t.get("creditCardId") == chosen_card["id"]) or (not chosen_card and t.get("creditCardId") in card_ids))
+        ]
+        if not targets:
+            self._info("Nothing to Clear", f"No entries displayed for {scope}.", parent=parent)
+            return
+        if confirm and not self._ask_yesno(
+            "Clear Credit Card Entries",
+            f"Clear all {len(targets)} displayed entries under {scope}?\n\nYou can re-import your CSV/OFX file anytime.",
+            warning=True,
+            parent=parent,
+        ):
+            return
+        now = now_ms()
+        for t in targets:
+            t["deletedAt"] = now
+            t["updatedAt"] = now
+        self.persist(f"Cleared {len(targets)} entries from {scope}.")
+
+    def clear_all_bank_charges(self, confirm: bool = True, parent: tk.Misc | None = None) -> None:
+        bank_ids = {b["id"] for b in self.data.get("banks", []) if not b.get("deletedAt")}
+        chosen_bank = self._get_selected_bank(allow_fallback=False)
+        scope = format_account_label(chosen_bank) if chosen_bank else "ALL Accounts"
+        targets = [
+            t for t in self.data["transactions"]
+            if not t.get("deletedAt")
+            and not t.get("creditCardId")
+            and ((chosen_bank and t.get("bankId") == chosen_bank["id"]) or (not chosen_bank and t.get("bankId") in bank_ids))
+        ]
+        if not targets:
+            self._info("Nothing to Clear", f"No entries displayed for {scope}.", parent=parent)
+            return
+        if confirm and not self._ask_yesno(
+            "Clear Banking Entries",
+            f"Clear all {len(targets)} displayed entries under {scope}?\n\nYou can re-import your CSV/OFX file anytime.",
+            warning=True,
+            parent=parent,
+        ):
+            return
+        now = now_ms()
+        for t in targets:
+            t["deletedAt"] = now
+            t["updatedAt"] = now
+        self.persist(f"Cleared {len(targets)} entries from {scope}.")
+
+    # ------------------------------------------------------------------
+    # Backups, Exports, Sample Data & Zero-Network Proof
+    # ------------------------------------------------------------------
+    def export_filtered_csv_dialog(self, parent: tk.Misc | None = None) -> None:
+        txs = list(self._last_filtered_txs)
+        if not txs:
+            self._info("Nothing to Download", "No transactions match your current filters.", parent=parent)
+            return
+        out = filedialog.asksaveasfilename(
+            parent=parent or self.root,
+            title=f"Download {len(txs)} Filtered Transactions to CSV",
+            defaultextension=".csv",
+            initialfile=f"clearbudget-filtered-{today_iso()}.csv",
+            filetypes=[("CSV Spreadsheet", "*.csv")],
+        )
+        if not out:
+            return
+        count = export_transactions_csv(self.data, Path(out), transactions=txs)
+        self.status_var.set(f"Downloaded {count} filtered transactions to {out}")
+        self._info("Filtered CSV Downloaded", f"Saved {count} filtered & sorted transaction(s) to:\n{out}", parent=parent)
+
+    def export_csv_dialog(self, parent: tk.Misc | None = None) -> None:
+        out = filedialog.asksaveasfilename(
+            parent=parent or self.root,
+            title="Export All Transactions to CSV Spreadsheet",
+            defaultextension=".csv",
+            initialfile=f"clearbudget-transactions-{today_iso()}.csv",
+            filetypes=[("CSV Spreadsheet", "*.csv")],
+        )
+        if not out:
+            return
+        count = export_transactions_csv(self.data, Path(out))
+        self.status_var.set(f"Exported {count} transactions to {out}")
+        self._info("CSV Exported", f"Saved {count} transactions to:\n{out}", parent=parent)
+
+    def export_ics_dialog(self, parent: tk.Misc | None = None) -> None:
+        out = filedialog.asksaveasfilename(
+            parent=parent or self.root,
+            title="Save Calendar Bill Reminders (.ics)",
+            defaultextension=".ics",
+            initialfile="clearbudget-bill-reminders.ics",
+            filetypes=[("Calendar File (.ics)", "*.ics")],
+        )
+        if not out:
+            return
+        ics = build_subscriptions_ics(self.data["subscriptions"], self._sym())
+        Path(out).write_text(ics, encoding="utf-8")
+        self.status_var.set(f"Saved calendar reminders to {out}")
+        self._info("Calendar Reminders Saved", f"Saved calendar reminders to:\n{out}", parent=parent)
+
+    def export_sync_pack_dialog(self, parent: tk.Misc | None = None) -> None:
+        pw = self._ask_string(
+            "Optional File Password",
+            "Enter an optional password to lock this backup file (or leave blank):",
+            show="*",
+            parent=parent,
+        )
+        if pw is None:
+            return
+        pw = pw.strip()
+        if pw and len(pw) < 4:
+            self._error("Password Too Short", "Optional password must be at least 4 characters (or blank).", parent=parent)
+            return
+        out = filedialog.asksaveasfilename(
+            parent=parent or self.root,
+            title="Save Local ClearBudget Backup File",
+            defaultextension=".clearbudget",
+            initialfile=f"clearbudget-backup-{today_iso()}.clearbudget",
+            filetypes=[("ClearBudget Backup", "*.clearbudget *.json")],
+        )
+        if not out:
+            return
+        try:
+            pack = create_sync_pack(self.data, include_receipts=True)
+            payload = encrypt_sync_pack(pack, pw) if pw else pack
+            Path(out).write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+            self._info("Backup Saved", f"Saved local ClearBudget backup:\n{out}", parent=parent)
+        except Exception as exc:
+            self._error("Backup Error", str(exc), parent=parent)
+
+    def import_sync_pack_dialog(self, parent: tk.Misc | None = None) -> None:
+        fpath = filedialog.askopenfilename(
+            parent=parent or self.root,
+            title="Restore / Merge ClearBudget Backup File",
+            filetypes=[("ClearBudget Backup", "*.clearbudget *.json")],
+        )
+        if not fpath:
+            return
+        try:
+            raw = json.loads(Path(fpath).read_text(encoding="utf-8"))
+            if raw.get("format") == "clearbudget-encrypted-v1":
+                pw = self._ask_string("Locked Backup File", "Enter the password used to lock this backup:", show="*", parent=parent)
+                if not pw:
+                    return
+                pack = decrypt_sync_pack(raw, pw)
+            elif raw.get("format") == "clearbudget-sync-pack":
+                pack = raw
+            else:
+                raise ValueError("Selected file is not a valid ClearBudget backup.")
+            merged, summary = merge_sync_pack(self.data, pack)
+            self.data = merged
+            self.persist(f"Merged backup from {summary['sourceDeviceName']}.")
+            self._info(
+                "Restore Complete",
+                f"Merged data from {summary['sourceDeviceName']}:\n"
+                f"• +{summary['transactionsAdded']} new transactions\n"
+                f"• {summary['transactionsUpdated']} updated transactions\n"
+                f"• +{summary['receiptsAdded']} receipt photos",
+                parent=parent,
+            )
+        except Exception as exc:
+            self._error("Restore Error", str(exc), parent=parent)
+
+    def open_vault_folder(self) -> None:
+        self.vault_dir.mkdir(parents=True, exist_ok=True)
+        if hasattr(os, "startfile"):
+            os.startfile(str(self.vault_dir))  # type: ignore[attr-defined]
+
+    def load_sample_data(self) -> None:
+        self.data = create_sample_household_data(
+            self.data["settings"]["deviceId"], self.data["settings"].get("deviceName", "Home Desktop")
+        )
+        for cat in self.data["categories"]:
+            if cat["id"] == "cat_housing":
+                cat["isFixedCost"] = True
+                cat["fixedKind"] = "bill"
+                cat["dueDay"] = 1
+        self.persist("Loaded sample household balances, transfers & upcoming bills (100% local).")
+
+    def wipe_vault_dialog(self, parent: tk.Misc | None = None) -> None:
+        if not self._ask_yesno(
+            "Wipe Local Vault",
+            "Permanently erase all local accounts, transactions, transfers, receipts, and settings for this user?",
+            warning=True,
+            parent=parent,
+        ):
+            return
+        self.data = create_empty_data(self.data["settings"].get("deviceName", "Home Desktop"))
+        self.persist("Local vault wiped clean.")
+
+    def show_zero_network_proof(self) -> None:
+        loaded_out = [m for m in OUTBOUND_NETWORK_MODULES if m in sys.modules]
+        status_line = (
+            "✓ ZERO outbound internet client modules loaded!"
+            if not loaded_out
+            else f"Loaded: {', '.join(loaded_out)}"
+        )
+        sync_state = (
+            f"Active on Private Home Wi-Fi LAN only ({self.lan_sync.lan_url})"
+            if self.lan_sync.is_running
+            else "Stopped (100% offline)"
+        )
+        self._info(
+            "ClearBudget — Live Privacy Proof",
+            f"{status_line}\n\n"
+            f"• Cloud Servers / Accounts / Cookies: ZERO\n"
+            f"• Receipt Photo Reader: 100% local on Windows (0 bytes uploaded)\n"
+            f"• Home Wi-Fi Auto-Sync: {sync_state}\n"
+            f"  (Strictly blocks any external internet IP — private Home Router LAN only)\n"
+            f"• Local Data Folder: {self.vault_dir}",
+        )
+
+
+def run_app() -> None:
+    root = tk.Tk()
+    try:
+        ClearBudgetDesktopApp(root)
+    except Exception:
+        try:
+            root.destroy()
+        except Exception:
+            pass
+        raise
+    root.mainloop()

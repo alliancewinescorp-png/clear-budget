@@ -1,0 +1,24 @@
+# Python Desktop
+ClearBudget-Desktop/.venv/
+ClearBudget-Desktop/build/
+ClearBudget-Desktop/dist/
+ClearBudget-Desktop/__pycache__/
+ClearBudget-Desktop/**/__pycache__/
+ClearBudget-Desktop/.pytest_cache/
+ClearBudget-Desktop/ClearBudget-Data/
+ClearBudget-Desktop/*.exe
+*.lnk
+*.pyc
+*.pyo
+clearbudget-vault.json
+vault_*.json
+profiles.json
+*.clearbudget
+
+# Android
+ClearBudget-Android/.gradle/
+ClearBudget-Android/build/
+ClearBudget-Android/app/build/
+ClearBudget-Android/local.properties
+.idea/
+*.iml
