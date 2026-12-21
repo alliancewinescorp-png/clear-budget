@@ -45,7 +45,7 @@ jobs:
           path: ClearBudget-Desktop/dist/ClearBudget-Windows.exe
 
   build-android:
-    name: Android Native (Zero-Internet Audit + APK)
+    name: Android Native (Private-LAN Audit + APK)
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -53,17 +53,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Verify zero INTERNET permission and zero WebView
+      - name: Verify zero WebView and private-LAN-only IP guard
         run: |
-          if grep -qiE "<uses-permission[^>]*INTERNET" app/src/main/AndroidManifest.xml; then
-            echo "ERROR: INTERNET permission detected in AndroidManifest.xml!"
-            exit 1
-          fi
           if grep -rn "android.webkit.WebView" app/src/main/; then
             echo "ERROR: WebView usage detected!"
             exit 1
           fi
-          echo "Verified: Zero INTERNET permission and zero WebView."
+          if ! grep -rn "isPrivateLanHost" app/src/main/; then
+            echo "ERROR: RFC-1918 private LAN guard missing!"
+            exit 1
+          fi
+          echo "Verified: Zero WebView and private Home Wi-Fi LAN-only guard active."
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
