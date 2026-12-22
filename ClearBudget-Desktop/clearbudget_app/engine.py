@@ -42,7 +42,17 @@ CURRENCIES: list[tuple[str, str, str]] = [
     ("JPY", "¥", "Japanese Yen (¥)"),
 ]
 
-ACCOUNT_TYPES: tuple[str, ...] = ("Cash in Hand", "Checking", "Savings", "Debit", "CD", "Brokerage", "IRA", "401K")
+ACCOUNT_TYPES: tuple[str, ...] = (
+    "Cash in Hand",
+    "Checking",
+    "Savings",
+    "Debit",
+    "CD",
+    "Brokerage Cash",
+    "Brokerage Stocks (Approx.)",
+    "IRA",
+    "401K",
+)
 
 FIXED_FREQUENCIES: tuple[tuple[str, str], ...] = (
     ("weekly", "Weekly"),
@@ -2382,7 +2392,7 @@ def compute_account_balances(data: dict[str, Any]) -> dict[str, Any]:
     active_trs = [tr for tr in data.get("transfers", []) if not tr.get("deletedAt")]
 
     cash_hand_accts = [a for a in accounts if str(a.get("accountType") or "") == "Cash in Hand"]
-    brok_accts = [a for a in accounts if str(a.get("accountType") or "") == "Brokerage"]
+    brok_accts = [a for a in accounts if str(a.get("accountType") or "") in ("Brokerage", "Brokerage Cash")]
     ira_accts = [a for a in accounts if str(a.get("accountType") or "") == "IRA"]
     default_cash_hand_id = cash_hand_accts[0]["id"] if cash_hand_accts else ""
     sole_brok_id = brok_accts[0]["id"] if len(brok_accts) == 1 else ""
@@ -2470,7 +2480,8 @@ def compute_account_balances(data: dict[str, Any]) -> dict[str, Any]:
     chk_tot = round_money(totals_by_type.get("Checking", 0.0))
     sav_tot = round_money(totals_by_type.get("Savings", 0.0))
     debit_tot = round_money(totals_by_type.get("Debit", 0.0))
-    brok_tot = round_money(totals_by_type.get("Brokerage", 0.0))
+    brok_tot = round_money(totals_by_type.get("Brokerage", 0.0) + totals_by_type.get("Brokerage Cash", 0.0))
+    brok_stocks_acct_tot = round_money(totals_by_type.get("Brokerage Stocks (Approx.)", 0.0))
     ira_tot = round_money(totals_by_type.get("IRA", 0.0))
     bank_cash_tot = round_money(chk_tot + sav_tot + debit_tot)
     return {
@@ -2478,10 +2489,12 @@ def compute_account_balances(data: dict[str, Any]) -> dict[str, Any]:
         "cashInHandTotal": cash_hand_tot,
         "cashInBankTotal": bank_cash_tot,
         "cashInBrokerageTotal": brok_tot,
+        "brokerageStocksAccountTotal": brok_stocks_acct_tot,
         "cashInIraTotal": ira_tot,
         "cashInHandRows": [r for r in rows if r["accountType"] == "Cash in Hand"],
         "bankCashRows": [r for r in rows if r["accountType"] in ("Checking", "Savings", "Debit")],
-        "brokerageCashRows": [r for r in rows if r["accountType"] == "Brokerage"],
+        "brokerageCashRows": [r for r in rows if r["accountType"] in ("Brokerage", "Brokerage Cash")],
+        "brokerageStocksRows": [r for r in rows if r["accountType"] == "Brokerage Stocks (Approx.)"],
         "iraCashRows": [r for r in rows if r["accountType"] == "IRA"],
         "checkingTotal": chk_tot,
         "savingsTotal": sav_tot,

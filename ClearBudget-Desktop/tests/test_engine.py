@@ -540,6 +540,10 @@ def test_desktop_gui_startup_smoke(tmp_path: Path, monkeypatch) -> None:
         app._edit_brokerage_stocks()
         assert app.data["settings"]["brokerageStocksApprox"] == 12500.0
         assert app.kpi_labels["brokerage_stocks"][0].cget("text") == "$12,500.00"
+        monkeypatch.setattr(app, "_prompt_pick_account", lambda kind, items, parent=None: items[0])
+        monkeypatch.setattr(app, "_ask_float", lambda *a, **k: 3400.0)
+        app._edit_brokerage_cash()
+        assert app.kpi_labels["brokerage"][0].cget("text") == "$3,400.00"
 
         app.open_all_expenses_window()
         app.open_accounts_hub_window()
@@ -762,6 +766,7 @@ def test_desktop_gui_startup_smoke(tmp_path: Path, monkeypatch) -> None:
         assert mv_tx["bankId"] == "bk_deb_mv" and mv_tx["creditCardId"] == ""
 
         app.bank_charges_tree.selection_set("tx_second_cc_1")
+        monkeypatch.setattr(app, "_prompt_pick_account", lambda kind, items, parent=None: next((x for x in items if x["id"] == "bk_brok_mv"), items[0]))
         app.move_entries_to_destination(app.bank_charges_tree, "bank", "brokerage")
         assert mv_tx["bankId"] == "bk_brok_mv" and mv_tx["creditCardId"] == ""
 
@@ -1231,7 +1236,8 @@ def test_debit_brokerage_correlation_and_fixed_vs_onetime_income(tmp_path: Path)
     )
 
     assert "Debit" in ACCOUNT_TYPES
-    assert "Brokerage" in ACCOUNT_TYPES
+    assert "Brokerage Cash" in ACCOUNT_TYPES
+    assert "Brokerage Stocks (Approx.)" in ACCOUNT_TYPES
 
     data = create_empty_data("Home Desktop")
     dev_id = data["settings"]["deviceId"]
@@ -1591,7 +1597,8 @@ def test_four_cash_categories_individual_brokerage_ira_stock_trades_and_budget_d
     )
 
     assert "Cash in Hand" in ACCOUNT_TYPES
-    assert "Brokerage" in ACCOUNT_TYPES
+    assert "Brokerage Cash" in ACCOUNT_TYPES
+    assert "Brokerage Stocks (Approx.)" in ACCOUNT_TYPES
     assert "IRA" in ACCOUNT_TYPES
 
     data = create_empty_data("Home Desktop")

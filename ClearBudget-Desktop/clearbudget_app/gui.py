@@ -1112,7 +1112,117 @@ class ClearBudgetDesktopApp:
                 hand_acct["deviceId"] = dev_id
             self.persist(f"Updated Cash in Hand to {format_money(target_val, self._sym())}.")
 
+        def _edit_account_group_balance(
+            title: str,
+            match_types: tuple[str, ...],
+            default_type: str,
+            default_name: str,
+        ) -> None:
+            acct_bal = compute_account_balances(self.data)
+            matched_rows = [r for r in acct_bal["rows"] if r["accountType"] in match_types]
+            target_acct: dict[str, Any] | None = None
+            cur_est = 0.0
+            if len(matched_rows) == 1:
+                target_acct = matched_rows[0]["account"]
+                cur_est = float(matched_rows[0]["estimatedBalance"])
+            elif len(matched_rows) > 1:
+                picked = self._prompt_pick_account("bank", [r["account"] for r in matched_rows], parent=win)
+                if not picked:
+                    return
+                target_acct = picked
+                m_row = next((r for r in matched_rows if r["account"]["id"] == picked["id"]), None)
+                cur_est = float(m_row["estimatedBalance"]) if m_row else float(picked.get("anchorBalance", 0.0))
+
+            lbl = format_account_label(target_acct) if target_acct else default_name
+            new_val = self._ask_float(
+                f"Edit {title}",
+                f"Enter current balance for '{lbl}' ({self._sym().strip()}, 0.00 allowed):",
+                initial=max(0.0, cur_est),
+                min_val=0.0,
+                parent=win,
+            )
+            if new_val is None:
+                return
+            target_val = round_money(new_val)
+            now = now_ms()
+            dev_id = self.data["settings"]["deviceId"]
+            if target_acct is None:
+                self.data.setdefault("banks", []).append(
+                    {
+                        "id": generate_id("bank"),
+                        "accountType": default_type,
+                        "name": default_name,
+                        "last4": "",
+                        "anchorBalance": target_val,
+                        "anchorDate": "",
+                        "address": "",
+                        "phone": "",
+                        "email": "",
+                        "website": "",
+                        "lastImportedAt": "",
+                        "updatedAt": now,
+                        "deviceId": dev_id,
+                    }
+                )
+            else:
+                cur_anchor = float(target_acct.get("anchorBalance", 0.0))
+                target_acct["anchorBalance"] = round_money(cur_anchor + (target_val - cur_est))
+                target_acct["updatedAt"] = now
+                target_acct["deviceId"] = dev_id
+            self.persist(f"Updated {title} ({lbl}) to {format_money(target_val, self._sym())}.")
+
+        def edit_checking_balance() -> None:
+            _edit_account_group_balance("Cash in Bank (Checking)", ("Checking",), "Checking", "Bank Checking")
+
+        def edit_savings_cds_balance() -> None:
+            _edit_account_group_balance("Savings & CDs", ("Savings", "CD"), "Savings", "Savings Account")
+
+        def edit_brokerage_cash() -> None:
+            _edit_account_group_balance("Brokerage Cash", ("Brokerage", "Brokerage Cash"), "Brokerage Cash", "Brokerage Cash")
+
+        def edit_ira_cash() -> None:
+            _edit_account_group_balance("IRA Cash", ("IRA",), "IRA", "IRA Cash")
+
+        def edit_cc_debt_balance() -> None:
+            cards = sorted(
+                [c for c in self.data.get("creditCards", []) if not c.get("deletedAt")],
+                key=lambda c: format_card_label(c).lower(),
+            )
+            if not cards:
+                self.open_credit_card_dialog(parent=win)
+                return
+            card = self._prompt_pick_account("card", cards, parent=win)
+            if not card:
+                return
+            cc_sum = compute_credit_card_summary(self.data)
+            crow = next((r for r in cc_sum["rows"] if r["card"]["id"] == card["id"]), None)
+            cur_debt = float(crow["currentBalance"]) if crow else float(card.get("carryoverBalance", 0.0))
+            new_val = self._ask_float(
+                "Edit Credit Card Balance",
+                f"Enter current balance / debt for '{format_card_label(card)}' ({self._sym().strip()}, 0.00 allowed):",
+                initial=max(0.0, cur_debt),
+                min_val=0.0,
+                parent=win,
+            )
+            if new_val is None:
+                return
+            target_val = round_money(new_val)
+            cur_carry = float(card.get("carryoverBalance", 0.0))
+            card["carryoverBalance"] = round_money(max(0.0, cur_carry + (target_val - cur_debt)))
+            card["updatedAt"] = now_ms()
+            self.persist(f"Updated {format_card_label(card)} balance to {format_money(target_val, self._sym())}.")
+
         def edit_brokerage_stocks() -> None:
+            acct_bal = compute_account_balances(self.data)
+            stk_rows = acct_bal.get("brokerageStocksRows", [])
+            if stk_rows:
+                _edit_account_group_balance(
+                    "Brokerage Stocks (Approx.)",
+                    ("Brokerage Stocks (Approx.)",),
+                    "Brokerage Stocks (Approx.)",
+                    "Brokerage Stocks",
+                )
+                return
             cur_val = float(self.data.get("settings", {}).get("brokerageStocksApprox", 0.0))
             new_val = self._ask_float(
                 "Edit Brokerage Stocks (Approx.)",
@@ -1153,12 +1263,12 @@ class ClearBudgetDesktopApp:
         kpi_labels: dict[str, tuple[tk.Label, tk.Label]] = {}
         bal_specs: list[tuple[int, int, str, str, str, str, Any]] = [
             (0, 0, "cash_hand", "CASH IN HAND", ACCENT, ACCENT, edit_cash_in_hand),
-            (0, 1, "cash", "CASH IN BANK (CHECKING)", ACCENT, ACCENT, None),
-            (0, 2, "cds", "SAVINGS & CDs", CTRL_BORDER, FG, None),
-            (0, 3, "cc_debt", "CC DEBT (CYCLE / TOTAL)", CTRL_BORDER, WARN, None),
-            (1, 0, "brokerage", "BROKERAGE CASH", CTRL_BORDER, BORDER, None),
+            (0, 1, "cash", "CASH IN BANK (CHECKING)", ACCENT, ACCENT, edit_checking_balance),
+            (0, 2, "cds", "SAVINGS & CDs", CTRL_BORDER, FG, edit_savings_cds_balance),
+            (0, 3, "cc_debt", "CC DEBT (CYCLE / TOTAL)", CTRL_BORDER, WARN, edit_cc_debt_balance),
+            (1, 0, "brokerage", "BROKERAGE CASH", CTRL_BORDER, BORDER, edit_brokerage_cash),
             (1, 1, "brokerage_stocks", "BROKERAGE STOCKS (APPROX.)", CTRL_BORDER, BORDER, edit_brokerage_stocks),
-            (1, 2, "ira", "IRA CASH", CTRL_BORDER, BORDER, None),
+            (1, 2, "ira", "IRA CASH", CTRL_BORDER, BORDER, edit_ira_cash),
             (1, 3, "ira_stocks", "IRA STOCKS (APPROX.)", CTRL_BORDER, BORDER, edit_ira_stocks),
         ]
         for r_idx, c_idx, key, title, b_col, val_col, edit_fn in bal_specs:
@@ -1176,12 +1286,14 @@ class ClearBudgetDesktopApp:
             tk.Label(hdr_r, text=title, bg=BG, fg=MUTED, font=self._font(-2, bold=True)).pack(side="left")
             if callable(edit_fn):
                 e_lbl = tk.Label(
-                    hdr_r, text="Edit", bg=BG, fg=BORDER, font=self._font(-2, bold=True), cursor="hand2"
+                    hdr_r, text="[Edit]", bg=BG, fg=BORDER, font=self._font(-2, bold=True), cursor="hand2"
                 )
                 e_lbl.pack(side="right")
                 e_lbl.bind("<Button-1>", lambda _e, fn=edit_fn: fn())
-            val_lbl = tk.Label(card, text="$0.00", bg=BG, fg=val_col, font=self._font(5, bold=True))
+            val_lbl = tk.Label(card, text="$0.00", bg=BG, fg=val_col, font=self._font(5, bold=True), cursor="hand2")
             val_lbl.pack(anchor="w", padx=6)
+            if callable(edit_fn):
+                val_lbl.bind("<Button-1>", lambda _e, fn=edit_fn: fn())
             sub_lbl = tk.Label(
                 card, text="", bg=BG, fg=MUTED, font=self._font(-2), anchor="w", justify="left", wraplength=255
             )
@@ -1189,7 +1301,12 @@ class ClearBudgetDesktopApp:
             kpi_labels[key] = (val_lbl, sub_lbl)
         self.kpi_labels = kpi_labels
         self._edit_cash_in_hand = edit_cash_in_hand
+        self._edit_checking_balance = edit_checking_balance
+        self._edit_savings_cds_balance = edit_savings_cds_balance
+        self._edit_cc_debt_balance = edit_cc_debt_balance
+        self._edit_brokerage_cash = edit_brokerage_cash
         self._edit_brokerage_stocks = edit_brokerage_stocks
+        self._edit_ira_cash = edit_ira_cash
         self._edit_ira_stocks = edit_ira_stocks
 
         # Cash-Flow, Projections & Interim Strip
@@ -1303,10 +1420,18 @@ class ClearBudgetDesktopApp:
             )
 
             # 5. Brokerage Stocks (Approx.)
-            bstk_val = round_money(float(self.data.get("settings", {}).get("brokerageStocksApprox", 0.0)))
+            brok_stk_rows = acct_bal.get("brokerageStocksRows", [])
+            bstk_val = (
+                acct_bal.get("brokerageStocksAccountTotal", 0.0)
+                if brok_stk_rows
+                else round_money(float(self.data.get("settings", {}).get("brokerageStocksApprox", 0.0)))
+            )
             bstk_v, bstk_sub = kpi_labels["brokerage_stocks"]
             bstk_v.config(text=format_money(bstk_val, sym))
-            bstk_sub.config(text="Approx. market value · Click Edit to update")
+            bstk_sub.config(
+                text="\n".join(f"{r['label']}: {format_money(r['estimatedBalance'], sym)}" for r in brok_stk_rows[:3])
+                if brok_stk_rows else "Approx. market value · Click [Edit] to update"
+            )
 
             # 6. IRA Cash (each IRA account updated individually)
             ira_rows = acct_bal.get("iraCashRows", [])
@@ -2339,7 +2464,7 @@ class ClearBudgetDesktopApp:
                 return "Cash in Hand"
             if at == "Debit":
                 return "Debit"
-            if at == "Brokerage":
+            if at in ("Brokerage", "Brokerage Cash", "Brokerage Stocks (Approx.)"):
                 return "Brokerage"
             if at in ("IRA", "401K"):
                 return "IRA"
@@ -2832,15 +2957,15 @@ class ClearBudgetDesktopApp:
         ] or ["Cash in Hand (Wallet)"]
         debit_bank_labels = (
             [format_account_label(b) for b in active_banks if str(b.get("accountType", "")).strip() == "Debit"]
-            + [format_account_label(b) for b in active_banks if str(b.get("accountType", "")).strip() in ("Checking", "Savings", "Brokerage")]
+            + [format_account_label(b) for b in active_banks if str(b.get("accountType", "")).strip() in ("Checking", "Savings", "Brokerage", "Brokerage Cash")]
         ) or ["Add Debit / Bank Account in Accounts & Cards"]
         bank_only_labels = [
             format_account_label(b) for b in active_banks if str(b.get("accountType", "")).strip() in ("Checking", "Savings", "Debit", "CD")
         ] or list(bank_id_by_label.keys()) or ["Add Bank Account in Accounts & Cards"]
         all_non_cc_labels = list(bank_id_by_label.keys()) or ["Add Account in Accounts & Cards"]
         brok_labels = [
-            format_account_label(b) for b in active_banks if str(b.get("accountType", "")).strip() == "Brokerage"
-        ] or ["Add Brokerage Account in Accounts & Cards"]
+            format_account_label(b) for b in active_banks if str(b.get("accountType", "")).strip() in ("Brokerage", "Brokerage Cash")
+        ] or ["Add Brokerage Cash Account in Accounts & Cards"]
         ira_labels = [
             format_account_label(b) for b in active_banks if str(b.get("accountType", "")).strip() == "IRA"
         ] or ["Add IRA Account in Accounts & Cards"]
@@ -4689,7 +4814,7 @@ class ClearBudgetDesktopApp:
         )
         bank_id_by_lbl = {format_account_label(b): b["id"] for b in banks}
         bank_labels = ["Cash in Hand (Wallet)"] + list(bank_id_by_lbl.keys())
-        brok_inc_labels = [format_account_label(b) for b in banks if str(b.get("accountType", "")).strip() == "Brokerage"]
+        brok_inc_labels = [format_account_label(b) for b in banks if str(b.get("accountType", "")).strip() in ("Brokerage", "Brokerage Cash")]
         ira_inc_labels = [format_account_label(b) for b in banks if str(b.get("accountType", "")).strip() == "IRA"]
         cash_inc_labels = [format_account_label(b) for b in banks if str(b.get("accountType", "")).strip() == "Cash in Hand"]
         init_bank_lbl = bank_labels[0]
@@ -7479,10 +7604,10 @@ class ClearBudgetDesktopApp:
             target_label = format_account_label(target)
         elif dk == "brokerage":
             candidates = [
-                b for b in all_banks if str(b.get("accountType", "")).strip().lower() in ("brokerage", "ira", "401k")
+                b for b in all_banks if str(b.get("accountType", "")).strip().lower() in ("brokerage", "brokerage cash", "ira", "401k")
             ]
             candidates.sort(
-                key=lambda b: (0 if str(b.get("accountType", "")).strip().lower() == "brokerage" else 1, format_account_label(b).lower())
+                key=lambda b: (0 if str(b.get("accountType", "")).strip().lower() in ("brokerage", "brokerage cash") else 1, format_account_label(b).lower())
             )
             if not candidates:
                 self._info(
