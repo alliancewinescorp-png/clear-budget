@@ -1048,8 +1048,8 @@ class ClearBudgetDesktopApp:
     def open_overview_window(self) -> None:
         win, outer = self._create_themed_dialog(
             "Overview — Balances, Cash-Flow Projections & Upcoming Schedule",
-            1260,
-            675,
+            1240,
+            730,
             resizable=True,
             modal=False,
             singleton_key="overview_win",
@@ -1062,36 +1062,135 @@ class ClearBudgetDesktopApp:
         body = tk.Frame(outer, bg=SURFACE)
         body.pack(fill="both", expand=True, padx=12, pady=10)
 
-        # 6 Estimated Balance Cards: 4 Cash Categories (Cash in Hand, Cash in Bank, Cash in Brokerage, Cash in IRA) + CDs + CC Debt
-        kpi_row = tk.Frame(body, bg=SURFACE)
-        kpi_row.pack(fill="x", pady=(0, 10))
-        for i in range(6):
-            kpi_row.columnconfigure(i, weight=1, uniform="ov_kpi")
+        def edit_cash_in_hand() -> None:
+            acct_bal = compute_account_balances(self.data)
+            cur_val = float(acct_bal.get("cashInHandTotal", 0.0))
+            new_val = self._ask_float(
+                "Edit Cash in Hand",
+                f"Enter current Cash in Hand ({self._sym().strip()}, 0.00 allowed):",
+                initial=max(0.0, cur_val),
+                min_val=0.0,
+                parent=win,
+            )
+            if new_val is None:
+                return
+            target_val = round_money(new_val)
+            now = now_ms()
+            dev_id = self.data["settings"]["deviceId"]
+            hand_acct = next(
+                (
+                    b
+                    for b in self.data.get("banks", [])
+                    if not b.get("deletedAt") and str(b.get("accountType") or "") == "Cash in Hand"
+                ),
+                None,
+            )
+            if hand_acct is None:
+                # Account for any unattached cash transactions so live Cash in Hand equals exact target_val
+                unattached_delta = round_money(cur_val)
+                self.data.setdefault("banks", []).append(
+                    {
+                        "id": generate_id("bank"),
+                        "accountType": "Cash in Hand",
+                        "name": "Cash in Hand",
+                        "last4": "",
+                        "anchorBalance": round_money(target_val - unattached_delta),
+                        "anchorDate": "",
+                        "address": "",
+                        "phone": "",
+                        "email": "",
+                        "website": "",
+                        "lastImportedAt": "",
+                        "updatedAt": now,
+                        "deviceId": dev_id,
+                    }
+                )
+            else:
+                cur_anchor = float(hand_acct.get("anchorBalance", 0.0))
+                hand_acct["anchorBalance"] = round_money(cur_anchor + (target_val - cur_val))
+                hand_acct["updatedAt"] = now
+                hand_acct["deviceId"] = dev_id
+            self.persist(f"Updated Cash in Hand to {format_money(target_val, self._sym())}.")
+
+        def edit_brokerage_stocks() -> None:
+            cur_val = float(self.data.get("settings", {}).get("brokerageStocksApprox", 0.0))
+            new_val = self._ask_float(
+                "Edit Brokerage Stocks (Approx.)",
+                f"Approximate total Brokerage Stocks value ({self._sym().strip()}, 0.00 allowed):",
+                initial=max(0.0, cur_val),
+                min_val=0.0,
+                parent=win,
+            )
+            if new_val is None:
+                return
+            self.data.setdefault("settings", {})["brokerageStocksApprox"] = round_money(new_val)
+            self.data["settings"]["updatedAt"] = now_ms()
+            self.persist(f"Updated Brokerage Stocks (Approx.) to {format_money(new_val, self._sym())}.")
+
+        def edit_ira_stocks() -> None:
+            cur_val = float(self.data.get("settings", {}).get("iraStocksApprox", 0.0))
+            new_val = self._ask_float(
+                "Edit IRA Stocks (Approx.)",
+                f"Approximate total IRA Stocks value ({self._sym().strip()}, 0.00 allowed):",
+                initial=max(0.0, cur_val),
+                min_val=0.0,
+                parent=win,
+            )
+            if new_val is None:
+                return
+            self.data.setdefault("settings", {})["iraStocksApprox"] = round_money(new_val)
+            self.data["settings"]["updatedAt"] = now_ms()
+            self.persist(f"Updated IRA Stocks (Approx.) to {format_money(new_val, self._sym())}.")
+
+        # 2 rows x 4 clean balance cards:
+        # Row 1: CASH IN HAND [Edit] | CASH IN BANK (CHECKING) | SAVINGS & CDs | CC DEBT
+        # Row 2: BROKERAGE CASH | BROKERAGE STOCKS (APPROX.) [Edit] | IRA CASH | IRA STOCKS (APPROX.) [Edit]
+        kpi_grid = tk.Frame(body, bg=SURFACE)
+        kpi_grid.pack(fill="x", pady=(0, 8))
+        for i in range(4):
+            kpi_grid.columnconfigure(i, weight=1, uniform="ov_kpi")
 
         kpi_labels: dict[str, tuple[tk.Label, tk.Label]] = {}
-        bal_specs = [
-            ("cash_hand", "CASH IN HAND", ACCENT, ACCENT),
-            ("cash", "CASH IN BANK", ACCENT, ACCENT),
-            ("brokerage", "CASH IN BROKERAGE", CTRL_BORDER, BORDER),
-            ("ira", "CASH IN IRA", CTRL_BORDER, BORDER),
-            ("cds", "CDs (EST. BAL)", CTRL_BORDER, FG),
-            ("cc_debt", "CC DEBT (CYCLE / TOTAL)", CTRL_BORDER, WARN),
+        bal_specs: list[tuple[int, int, str, str, str, str, Any]] = [
+            (0, 0, "cash_hand", "CASH IN HAND", ACCENT, ACCENT, edit_cash_in_hand),
+            (0, 1, "cash", "CASH IN BANK (CHECKING)", ACCENT, ACCENT, None),
+            (0, 2, "cds", "SAVINGS & CDs", CTRL_BORDER, FG, None),
+            (0, 3, "cc_debt", "CC DEBT (CYCLE / TOTAL)", CTRL_BORDER, WARN, None),
+            (1, 0, "brokerage", "BROKERAGE CASH", CTRL_BORDER, BORDER, None),
+            (1, 1, "brokerage_stocks", "BROKERAGE STOCKS (APPROX.)", CTRL_BORDER, BORDER, edit_brokerage_stocks),
+            (1, 2, "ira", "IRA CASH", CTRL_BORDER, BORDER, None),
+            (1, 3, "ira_stocks", "IRA STOCKS (APPROX.)", CTRL_BORDER, BORDER, edit_ira_stocks),
         ]
-        for idx, (key, title, b_col, val_col) in enumerate(bal_specs):
-            card_wrap = self._card(kpi_row, bg=BG, border_color=b_col, parent_bg=SURFACE)
-            card_wrap.grid(row=0, column=idx, sticky="nsew", padx=(0 if idx == 0 else 6, 0))
-            card = card_wrap.body
-            tk.Label(card, text=title, bg=BG, fg=MUTED, font=self._font(-2, bold=True)).pack(
-                anchor="w", padx=6, pady=(2, 2)
+        for r_idx, c_idx, key, title, b_col, val_col, edit_fn in bal_specs:
+            card_wrap = self._card(kpi_grid, bg=BG, border_color=b_col, parent_bg=SURFACE)
+            card_wrap.grid(
+                row=r_idx,
+                column=c_idx,
+                sticky="nsew",
+                padx=(0 if c_idx == 0 else 8, 0),
+                pady=(0 if r_idx == 0 else 6, 0),
             )
+            card = card_wrap.body
+            hdr_r = tk.Frame(card, bg=BG)
+            hdr_r.pack(fill="x", padx=6, pady=(2, 1))
+            tk.Label(hdr_r, text=title, bg=BG, fg=MUTED, font=self._font(-2, bold=True)).pack(side="left")
+            if callable(edit_fn):
+                e_lbl = tk.Label(
+                    hdr_r, text="Edit", bg=BG, fg=BORDER, font=self._font(-2, bold=True), cursor="hand2"
+                )
+                e_lbl.pack(side="right")
+                e_lbl.bind("<Button-1>", lambda _e, fn=edit_fn: fn())
             val_lbl = tk.Label(card, text="$0.00", bg=BG, fg=val_col, font=self._font(5, bold=True))
             val_lbl.pack(anchor="w", padx=6)
             sub_lbl = tk.Label(
-                card, text="", bg=BG, fg=MUTED, font=self._font(-2), anchor="w", justify="left", wraplength=180
+                card, text="", bg=BG, fg=MUTED, font=self._font(-2), anchor="w", justify="left", wraplength=255
             )
-            sub_lbl.pack(anchor="w", padx=6, pady=(2, 2))
+            sub_lbl.pack(anchor="w", padx=6, pady=(1, 2))
             kpi_labels[key] = (val_lbl, sub_lbl)
         self.kpi_labels = kpi_labels
+        self._edit_cash_in_hand = edit_cash_in_hand
+        self._edit_brokerage_stocks = edit_brokerage_stocks
+        self._edit_ira_stocks = edit_ira_stocks
 
         # Cash-Flow, Projections & Interim Strip
         strip_wrap = self._card(body, bg=BG, border_color=CTRL_BORDER, parent_bg=SURFACE)
@@ -1160,57 +1259,70 @@ class ClearBudgetDesktopApp:
             else:
                 sample_btn.pack_forget()
 
-            # 1. Cash in Hand
+            # 1. Cash in Hand (completely separate from Bank & Brokerage — click Edit to set, $0.00 allowed)
             hand_rows = acct_bal.get("cashInHandRows", [])
             hand_tot = acct_bal.get("cashInHandTotal", 0.0)
             hand_v, hand_sub = kpi_labels["cash_hand"]
             hand_v.config(text=format_money(hand_tot, sym), fg=DANGER if hand_tot < 0 else ACCENT)
             hand_sub.config(
-                text="\n".join(f"{r['label']}: {format_money(r['estimatedBalance'], sym)}" for r in hand_rows[:4])
-                if hand_rows else "Wallet / Cash in Hand\n(Add in Accounts & Cards)"
+                text="\n".join(f"{r['label']}: {format_money(r['estimatedBalance'], sym)}" for r in hand_rows[:3])
+                if hand_rows else "Wallet / Cash on Hand · Click Edit to set"
             )
 
-            # 2. Cash in Bank (Checking, Savings & Bank Debit — listed individually)
-            bank_rows = acct_bal.get("bankCashRows", [])
-            bank_tot = acct_bal.get("cashInBankTotal", round_money(acct_bal["checkingTotal"] + acct_bal["savingsTotal"] + acct_bal["debitTotal"]))
+            # 2. Cash in Bank (Checking ONLY — Debit removed since Brokerage Cash funds Brokerage Debit)
+            chk_rows = [r for r in acct_bal["rows"] if r["accountType"] == "Checking"]
+            chk_tot = acct_bal.get("checkingTotal", 0.0)
             cash_v, cash_sub = kpi_labels["cash"]
-            cash_v.config(text=format_money(bank_tot, sym), fg=DANGER if bank_tot < 0 else ACCENT)
-            if bank_rows:
-                bank_lines = [f"{r['label']}: {format_money(r['estimatedBalance'], sym)}" for r in bank_rows[:4]]
-                if len(bank_rows) > 4:
-                    bank_lines.append(f"+{len(bank_rows) - 4} more bank acct(s)")
-                cash_sub.config(text="\n".join(bank_lines))
+            cash_v.config(text=format_money(chk_tot, sym), fg=DANGER if chk_tot < 0 else ACCENT)
+            if chk_rows:
+                chk_lines = [f"{r['label']}: {format_money(r['estimatedBalance'], sym)}" for r in chk_rows[:3]]
+                if len(chk_rows) > 3:
+                    chk_lines.append(f"+{len(chk_rows) - 3} more checking acct(s)")
+                cash_sub.config(text="\n".join(chk_lines))
             else:
-                cash_sub.config(text="Bank Cash: " + format_money(0.0, sym) + "\nAdd Checking/Savings/Debit")
+                cash_sub.config(text="No Checking account added yet")
 
-            # 3. Cash in Brokerage (each Brokerage account updated individually)
+            # 3. Savings & CDs
+            sav_cd_rows = [r for r in acct_bal["rows"] if r["accountType"] in ("Savings", "CD")]
+            sav_cd_tot = round_money(acct_bal.get("savingsTotal", 0.0) + acct_bal.get("cdTotal", 0.0))
+            cd_v, cd_sub = kpi_labels["cds"]
+            cd_v.config(text=format_money(sav_cd_tot, sym))
+            cd_sub.config(
+                text="\n".join(f"{r['label']}: {format_money(r['estimatedBalance'], sym)}" for r in sav_cd_rows[:3])
+                if sav_cd_rows else "No Savings or CDs added yet"
+            )
+
+            # 4. Brokerage Cash (available for Brokerage Debit — each Brokerage acct updated individually)
             brok_rows = acct_bal.get("brokerageCashRows", [])
             brok_v, brok_sub = kpi_labels["brokerage"]
             brok_tot = acct_bal.get("cashInBrokerageTotal", acct_bal["brokerageTotal"])
             brok_v.config(text=format_money(brok_tot, sym), fg=DANGER if brok_tot < 0 else BORDER)
             brok_sub.config(
-                text="\n".join(f"{r['label']}: {format_money(r['estimatedBalance'], sym)}" for r in brok_rows[:4])
-                if brok_rows else "No Brokerage acct added"
+                text="\n".join(f"{r['label']}: {format_money(r['estimatedBalance'], sym)}" for r in brok_rows[:3])
+                if brok_rows else "No Brokerage account added yet"
             )
 
-            # 4. Cash in IRA (each IRA account updated individually)
+            # 5. Brokerage Stocks (Approx.)
+            bstk_val = round_money(float(self.data.get("settings", {}).get("brokerageStocksApprox", 0.0)))
+            bstk_v, bstk_sub = kpi_labels["brokerage_stocks"]
+            bstk_v.config(text=format_money(bstk_val, sym))
+            bstk_sub.config(text="Approx. market value · Click Edit to update")
+
+            # 6. IRA Cash (each IRA account updated individually)
             ira_rows = acct_bal.get("iraCashRows", [])
             ira_v, ira_sub = kpi_labels["ira"]
             ira_tot = acct_bal.get("cashInIraTotal", acct_bal["iraTotal"])
             ira_v.config(text=format_money(ira_tot, sym), fg=DANGER if ira_tot < 0 else BORDER)
             ira_sub.config(
-                text="\n".join(f"{r['label']}: {format_money(r['estimatedBalance'], sym)}" for r in ira_rows[:4])
-                if ira_rows else "No IRA account added"
+                text="\n".join(f"{r['label']}: {format_money(r['estimatedBalance'], sym)}" for r in ira_rows[:3])
+                if ira_rows else "No IRA account added yet"
             )
 
-            # 5. CDs
-            cd_rows = [r for r in acct_bal["rows"] if r["accountType"] == "CD"]
-            cd_v, cd_sub = kpi_labels["cds"]
-            cd_v.config(text=format_money(acct_bal["cdTotal"], sym))
-            cd_sub.config(
-                text="\n".join(f"{r['label']}: {format_money(r['estimatedBalance'], sym)}" for r in cd_rows[:4])
-                if cd_rows else "No CDs added yet"
-            )
+            # 7. IRA Stocks (Approx.)
+            istk_val = round_money(float(self.data.get("settings", {}).get("iraStocksApprox", 0.0)))
+            istk_v, istk_sub = kpi_labels["ira_stocks"]
+            istk_v.config(text=format_money(istk_val, sym))
+            istk_sub.config(text="Approx. market value · Click Edit to update")
 
             cc_v, cc_sub = kpi_labels["cc_debt"]
             cc_v.config(text=format_money(cc_sum["totalDebt"], sym), fg=WARN if cc_sum["totalDebt"] > 0 else ACCENT)
@@ -1447,6 +1559,7 @@ class ClearBudgetDesktopApp:
             return f"+{format_money(val, sym)}" if val > 0 else f"-{format_money(abs(val), sym)}"
 
         def refresh_sheet() -> None:
+            prev_sel = tree.selection()
             tree.delete(*tree.get_children())
             row_meta.clear()
             sym = self._sym()
@@ -1619,6 +1732,9 @@ class ClearBudgetDesktopApp:
                 ),
                 tags=(net_tag,),
             )
+            if prev_sel and tree.exists(prev_sel[0]):
+                tree.selection_set(prev_sel[0])
+                tree.see(prev_sel[0])
 
         def edit_selected_pnl_row(_e: Any = None) -> None:
             sel = tree.selection()
@@ -1627,28 +1743,21 @@ class ClearBudgetDesktopApp:
                 return
             meta = row_meta.get(sel[0])
             if not meta:
+                self._info("Select an Item", "Section headers and totals cannot be edited directly — click an individual category or income row.", parent=win)
                 return
             rk = meta.get("rowKind")
             item_id = meta.get("id", "")
-            if rk == "fixed_income":
-                fi = next((x for x in self.data.get("fixedIncomes", []) if x["id"] == item_id), None)
-                if fi:
-                    self.open_add_income_dialog(existing_fixed=fi, parent=win)
-                else:
-                    self.open_add_income_dialog(default_fixed=True, parent=win)
-            elif rk == "tx_income":
-                self.open_view_income_dialog()
-            elif rk == "fixed_expense":
-                cat = next((c for c in self.data.get("categories", []) if c["id"] == item_id), None)
-                if cat:
-                    self.open_category_dialog(existing=cat, parent=win)
-            elif rk == "regular_expense" and item_id:
+            item_name = str(meta.get("name") or "Item")
+            sym_clean = self._sym().strip()
+
+            if rk in ("fixed_expense", "regular_expense"):
                 cat = next((c for c in self.data.get("categories", []) if c["id"] == item_id), None)
                 if not cat:
+                    self._info("Cannot Edit Row", f"No editable category found for '{item_name}'.", parent=win)
                     return
                 new_val = self._ask_float(
-                    "Set Projected Monthly Budget",
-                    f"Projected monthly budget for '{cat['name']}' ({self._sym().strip()}):",
+                    "Edit Projected Monthly Budget",
+                    f"Projected monthly budget for '{cat['name']}' ({sym_clean}, 0 or 0.00 allowed):",
                     initial=float(cat.get("monthlyBudget", 0.0)),
                     min_val=0.0,
                     parent=win,
@@ -1657,7 +1766,196 @@ class ClearBudgetDesktopApp:
                     return
                 cat["monthlyBudget"] = round_money(new_val)
                 cat["updatedAt"] = now_ms()
-                self.persist(f"Set projected monthly budget for '{cat['name']}' to {format_money(new_val, self._sym())}.")
+                self.persist(f"Set Projected for '{cat['name']}' to {format_money(new_val, self._sym())}.")
+                return
+
+            # Income row (Pay, Social Security / Pension, Interests, Rents, Stock Sales, etc.)
+            cur_proj_mo = float(meta.get("budgeted", 0.0))
+            if state["mode"] == "ytd":
+                cur_proj_mo = round_money(cur_proj_mo / max(1, int(state["month_key"].split("-")[1])))
+            elif state["mode"] == "annual":
+                cur_proj_mo = round_money(cur_proj_mo / 12.0)
+            new_val = self._ask_float(
+                "Edit Projected Monthly Income",
+                f"Projected monthly income for '{item_name}' ({sym_clean}, 0 or 0.00 allowed):",
+                initial=max(0.0, cur_proj_mo),
+                min_val=0.0,
+                parent=win,
+            )
+            if new_val is None:
+                return
+            now = now_ms()
+            dev_id = self.data["settings"]["deviceId"]
+            fi = next((x for x in self.data.get("fixedIncomes", []) if not x.get("deletedAt") and x["id"] == item_id), None)
+            if fi is None:
+                # Try matching by incomeKind label
+                fi = next(
+                    (
+                        x
+                        for x in self.data.get("fixedIncomes", [])
+                        if not x.get("deletedAt") and str(x.get("incomeKind", "")).strip().lower() == item_name.lower()
+                    ),
+                    None,
+                )
+            if fi is not None:
+                fi["amount"] = round_money(new_val)
+                fi["frequency"] = fi.get("frequency") or "monthly"
+                fi["updatedAt"] = now
+                fi["deviceId"] = dev_id
+            elif new_val > 0:
+                self.data.setdefault("fixedIncomes", []).append(
+                    {
+                        "id": generate_id("finc"),
+                        "name": item_name,
+                        "incomeKind": item_name,
+                        "amount": round_money(new_val),
+                        "frequency": "monthly",
+                        "dueDay": 1,
+                        "nextDueDate": "",
+                        "bankId": "",
+                        "paymentMethod": "ach",
+                        "paymentLabel": "ACH",
+                        "receiptId": None,
+                        "note": f"Projected {item_name}",
+                        "updatedAt": now,
+                        "deviceId": dev_id,
+                    }
+                )
+            self.persist(f"Set Projected for '{item_name}' to {format_money(new_val, self._sym())}.")
+
+        def edit_selected_actual_row() -> None:
+            sel = tree.selection()
+            if not sel:
+                self._info("Select an Item", "Click any Income or Expense item row first to edit its Actual amount.", parent=win)
+                return
+            meta = row_meta.get(sel[0])
+            if not meta:
+                self._info("Select an Item", "Section headers and totals cannot be edited directly — click an individual category or income row.", parent=win)
+                return
+            rk = str(meta.get("rowKind") or "regular_expense")
+            item_id = str(meta.get("id") or "")
+            item_name = str(meta.get("name") or "Item")
+            is_inc = rk not in ("fixed_expense", "regular_expense")
+            mk = state["month_key"]
+            pmode = state["mode"]
+            cur_txs = get_budget_row_transactions(
+                self.data, rk, item_id=item_id, item_name=item_name, period_mode=pmode, month_key=mk
+            )
+            cur_actual = round_money(sum(float(t.get("amount", 0.0)) for t in cur_txs))
+
+            new_val = self._ask_float(
+                "Edit Actual Amount",
+                f"Actual amount for '{item_name}' ({pmode.upper()} · {mk}) [{self._sym().strip()}, 0 or 0.00 allowed]:",
+                initial=cur_actual,
+                min_val=0.0,
+                parent=win,
+            )
+            if new_val is None:
+                return
+            target_amt = round_money(new_val)
+            now = now_ms()
+            dev_id = self.data["settings"]["deviceId"]
+
+            if target_amt == 0.0:
+                if cur_txs:
+                    if len(cur_txs) > 1 and not self._ask_yesno(
+                        "Set Actual to 0.00",
+                        f"Remove {len(cur_txs)} entries ({format_money(cur_actual, self._sym())}) in '{item_name}' for {mk} so Actual becomes {format_money(0.0, self._sym())}?",
+                        warning=True,
+                        parent=win,
+                    ):
+                        return
+                    for tx in cur_txs:
+                        tx["deletedAt"] = now
+                        tx["updatedAt"] = now
+                self.persist(f"Set Actual for '{item_name}' ({mk}) to {format_money(0.0, self._sym())}.")
+                return
+
+            if len(cur_txs) == 1:
+                cur_txs[0]["amount"] = target_amt
+                cur_txs[0]["updatedAt"] = now
+                self.persist(f"Updated Actual for '{item_name}' ({mk}) to {format_money(target_amt, self._sym())}.")
+                return
+
+            if len(cur_txs) > 1:
+                if target_amt > cur_actual:
+                    delta = round_money(target_amt - cur_actual)
+                    d_iso = today_iso() if today_iso().startswith(mk) else f"{mk}-01"
+                    new_tx = {
+                        "id": generate_id("tx"),
+                        "date": d_iso,
+                        "merchant": f"{item_name} (Adjustment)",
+                        "amount": delta,
+                        "type": "income" if is_inc else "expense",
+                        "categoryId": (
+                            ("cat_income_salary" if item_name == "Pay" else "cat_income_other")
+                            if is_inc
+                            else (item_id or "cat_other")
+                        ),
+                        "incomeKind": item_name if is_inc else "",
+                        "creditCardId": "",
+                        "bankId": "",
+                        "paymentMethod": "cash",
+                        "paymentLabel": "Budget Sheet Entry",
+                        "verificationStatus": "verified",
+                        "paidByMemberId": "member_primary",
+                        "splitMode": "personal",
+                        "note": "Manual Actual adjustment from Budget Sheet",
+                        "updatedAt": now,
+                        "deviceId": dev_id,
+                    }
+                    self.data["transactions"].insert(0, new_tx)
+                    self.persist(f"Updated Actual for '{item_name}' ({mk}) to {format_money(target_amt, self._sym())}.")
+                    return
+                if not self._ask_yesno(
+                    "Replace Entries with New Actual",
+                    f"'{item_name}' has {len(cur_txs)} entries totaling {format_money(cur_actual, self._sym())}.\n\n"
+                    f"Replace them with a single entry of {format_money(target_amt, self._sym())}? "
+                    "(Or click No and use 'View / Edit Entries' to edit individual items.)",
+                    warning=True,
+                    parent=win,
+                ):
+                    return
+                for tx in cur_txs:
+                    tx["deletedAt"] = now
+                    tx["updatedAt"] = now
+
+            d_iso = today_iso() if today_iso().startswith(mk) else f"{mk}-01"
+            self.data["transactions"].insert(
+                0,
+                {
+                    "id": generate_id("tx"),
+                    "date": d_iso,
+                    "merchant": item_name,
+                    "amount": target_amt,
+                    "type": "income" if is_inc else "expense",
+                    "categoryId": (
+                        (
+                            "cat_income_salary"
+                            if item_name == "Pay"
+                            else (
+                                "cat_income_stock_brokerage"
+                                if item_name == "Stock Sales (Brokerage)"
+                                else ("cat_income_stock_ira" if item_name == "Stock Sales (IRA)" else "cat_income_other")
+                            )
+                        )
+                        if is_inc
+                        else (item_id or "cat_other")
+                    ),
+                    "incomeKind": item_name if is_inc else "",
+                    "creditCardId": "",
+                    "bankId": "",
+                    "paymentMethod": "cash",
+                    "paymentLabel": "Budget Sheet Entry",
+                    "verificationStatus": "verified",
+                    "paidByMemberId": "member_primary",
+                    "splitMode": "personal",
+                    "note": "Entered from Budget Sheet (Edit Actual)",
+                    "updatedAt": now,
+                    "deviceId": dev_id,
+                },
+            )
+            self.persist(f"Set Actual for '{item_name}' ({mk}) to {format_money(target_amt, self._sym())}.")
 
         def add_budget_category() -> None:
             group_choices = [
@@ -1854,13 +2152,17 @@ class ClearBudgetDesktopApp:
 
         foot = tk.Frame(body, bg=SURFACE)
         foot.pack(fill="x")
-        self._btn(foot, "View / Edit Entries", view_selected_category_entries, primary=True, small=True).pack(side="left", padx=(0, 6))
-        self._btn(foot, "Set Projected", edit_selected_pnl_row, small=True).pack(side="left", padx=(0, 6))
-        self._btn(foot, "+ Add Cat", add_budget_category, small=True).pack(side="left", padx=(0, 6))
-        self._btn(foot, "Del Cat", delete_budget_category, danger=True, small=True).pack(side="left", padx=(0, 10))
-        self._btn(foot, "+ Income", lambda: self.open_add_income_dialog(parent=win), small=True).pack(side="left", padx=(0, 6))
-        self._btn(foot, "+ Expense", add_expense_from_budget, small=True).pack(side="left", padx=(0, 6))
+        self._btn(foot, "Edit Projected", edit_selected_pnl_row, primary=True, small=True).pack(side="left", padx=(0, 6))
+        self._btn(foot, "Edit Actual", edit_selected_actual_row, primary=True, small=True).pack(side="left", padx=(0, 6))
+        self._btn(foot, "View / Edit Entries", view_selected_category_entries, small=True).pack(side="left", padx=(0, 8))
+        self._btn(foot, "+ Add Cat", add_budget_category, small=True).pack(side="left", padx=(0, 5))
+        self._btn(foot, "Del Cat", delete_budget_category, danger=True, small=True).pack(side="left", padx=(0, 8))
+        self._btn(foot, "+ Income", lambda: self.open_add_income_dialog(parent=win), small=True).pack(side="left", padx=(0, 5))
+        self._btn(foot, "+ Expense", add_expense_from_budget, small=True).pack(side="left", padx=(0, 5))
         self._btn(foot, "Close", win.destroy, small=True).pack(side="right")
+
+        self._budget_edit_projected = edit_selected_pnl_row
+        self._budget_edit_actual = edit_selected_actual_row
 
         self._register_window_refresher(win, refresh_sheet)
         refresh_sheet()

@@ -1151,12 +1151,15 @@ def sera_float_box(
     initial: float = 0.0,
     min_value: float = 0.0,
 ) -> float | None:
-    """NoAnchors / SERA custom rounded numeric input dialog."""
+    """NoAnchors / SERA custom rounded numeric input dialog (accepts 0 and 0.00 cleanly)."""
     raw = sera_input_box(parent, prefs, title, prompt, initial=f"{initial:.2f}")
     if raw is None:
         return None
+    cleaned = raw.replace("$", "").replace("€", "").replace("£", "").replace(",", "").strip()
+    if cleaned == "" and min_value <= 0.0:
+        return 0.0
     try:
-        val = float(raw.replace("$", "").replace(",", "").strip())
+        val = float(cleaned)
         if val < min_value:
             raise ValueError
         return val

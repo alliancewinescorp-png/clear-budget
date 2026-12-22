@@ -522,10 +522,44 @@ def test_desktop_gui_startup_smoke(tmp_path: Path, monkeypatch) -> None:
         app.load_sample_data()
         app.open_overview_window()
         root.update_idletasks()
-        assert set(app.kpi_labels.keys()) == {"cash_hand", "cash", "brokerage", "ira", "cds", "cc_debt"}
+        assert set(app.kpi_labels.keys()) == {
+            "cash_hand",
+            "cash",
+            "cds",
+            "cc_debt",
+            "brokerage",
+            "brokerage_stocks",
+            "ira",
+            "ira_stocks",
+        }
+        # Test Edit Cash in Hand ($0.00 allowed) & Edit Brokerage Stocks (Approx.)
+        monkeypatch.setattr(app, "_ask_float", lambda *a, **k: 0.0)
+        app._edit_cash_in_hand()
+        assert app.kpi_labels["cash_hand"][0].cget("text") == "$0.00"
+        monkeypatch.setattr(app, "_ask_float", lambda *a, **k: 12500.0)
+        app._edit_brokerage_stocks()
+        assert app.data["settings"]["brokerageStocksApprox"] == 12500.0
+        assert app.kpi_labels["brokerage_stocks"][0].cget("text") == "$12,500.00"
+
         app.open_all_expenses_window()
         app.open_accounts_hub_window()
         app.open_budget_sheet_window()
+        root.update_idletasks()
+        # Test Budget Sheet Edit Projected (0.00 allowed) & Edit Actual (0.00 and positive allowed)
+        monkeypatch.setattr(app, "_info", lambda *a, **k: None)
+        monkeypatch.setattr(app, "_ask_yesno", lambda *a, **k: True)
+        groc_iid = next(i for i in app.budget_sheet_tree.get_children() if "cat_groceries" in i)
+        app.budget_sheet_tree.selection_set(groc_iid)
+        monkeypatch.setattr(app, "_ask_float", lambda *a, **k: 0.0)
+        app._budget_edit_projected()
+        groc_c = next(c for c in app.data["categories"] if c["id"] == "cat_groceries")
+        assert groc_c["monthlyBudget"] == 0.0
+        monkeypatch.setattr(app, "_ask_float", lambda *a, **k: 225.50)
+        app._budget_edit_actual()
+        assert app.budget_sheet_tree.item(groc_iid, "values")[3] == "$225.50"
+        monkeypatch.setattr(app, "_ask_float", lambda *a, **k: 0.0)
+        app._budget_edit_actual()
+        assert app.budget_sheet_tree.item(groc_iid, "values")[3] == "$0.00"
         app.open_expenses_income_menu()
         app.open_settings_menu()
         app.open_devices_menu()

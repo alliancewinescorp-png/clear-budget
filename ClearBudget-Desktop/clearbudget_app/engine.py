@@ -641,6 +641,8 @@ def create_empty_data(device_name: str = "Home Desktop") -> dict[str, Any]:
             "cardStatementsDir": "",
             "lastReceiptFolder": "",
             "lastInvoiceFolder": "",
+            "brokerageStocksApprox": 0.0,
+            "iraStocksApprox": 0.0,
             "regularCategoriesSeeded": True,
             "regularCategoriesSeededV2": True,
             "regularCategoriesSeededV3": True,
@@ -677,6 +679,8 @@ def load_vault(vault_path: Path | None = None) -> dict[str, Any]:
                 raw["settings"].setdefault("cardStatementsDir", "")
                 raw["settings"].setdefault("lastReceiptFolder", "")
                 raw["settings"].setdefault("lastInvoiceFolder", "")
+                raw["settings"].setdefault("brokerageStocksApprox", 0.0)
+                raw["settings"].setdefault("iraStocksApprox", 0.0)
                 ensure_regular_expense_categories(raw)
                 if materialize_recurring_expenses(raw) > 0:
                     try:
@@ -3135,6 +3139,8 @@ def create_sample_household_data(device_id: str, device_name: str = "Home Deskto
             "cardStatementsDir": "",
             "lastReceiptFolder": "",
             "lastInvoiceFolder": "",
+            "brokerageStocksApprox": 0.0,
+            "iraStocksApprox": 0.0,
             "regularCategoriesSeeded": True,
             "regularCategoriesSeededV2": True,
             "regularCategoriesSeededV3": True,
