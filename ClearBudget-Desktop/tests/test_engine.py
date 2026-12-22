@@ -532,9 +532,14 @@ def test_desktop_gui_startup_smoke(tmp_path: Path, monkeypatch) -> None:
             "ira",
             "ira_stocks",
         }
-        # Test Edit Cash in Hand ($0.00 allowed) & Edit Brokerage Stocks (Approx.)
-        monkeypatch.setattr(app, "_ask_float", lambda *a, **k: 0.0)
-        app._edit_cash_in_hand()
+        # Test Cash in Hand 3-option editor: 1) Correction, 2) Add, 3) Delete (including $0.00)
+        app._apply_cash_in_hand_change("correction", 100.0)
+        assert app.kpi_labels["cash_hand"][0].cget("text") == "$100.00"
+        app._apply_cash_in_hand_change("add", 50.0)
+        assert app.kpi_labels["cash_hand"][0].cget("text") == "$150.00"
+        app._apply_cash_in_hand_change("delete", 25.0)
+        assert app.kpi_labels["cash_hand"][0].cget("text") == "$125.00"
+        app._apply_cash_in_hand_change("delete", 0.0)
         assert app.kpi_labels["cash_hand"][0].cget("text") == "$0.00"
         monkeypatch.setattr(app, "_ask_float", lambda *a, **k: 12500.0)
         app._edit_brokerage_stocks()

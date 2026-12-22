@@ -1062,19 +1062,25 @@ class ClearBudgetDesktopApp:
         body = tk.Frame(outer, bg=SURFACE)
         body.pack(fill="both", expand=True, padx=12, pady=10)
 
-        def edit_cash_in_hand() -> None:
+        def _apply_cash_in_hand_change(mode: str, raw_amt: float) -> float:
+            """Applies 'correction' (=amt), 'add' (+amt), or 'delete' (-amt, or reset to 0) to Cash in Hand."""
             acct_bal = compute_account_balances(self.data)
-            cur_val = float(acct_bal.get("cashInHandTotal", 0.0))
-            new_val = self._ask_float(
-                "Edit Cash in Hand",
-                f"Enter current Cash in Hand ({self._sym().strip()}, 0.00 allowed):",
-                initial=max(0.0, cur_val),
-                min_val=0.0,
-                parent=win,
-            )
-            if new_val is None:
-                return
-            target_val = round_money(new_val)
+            cur_val = round_money(float(acct_bal.get("cashInHandTotal", 0.0)))
+            amt = round_money(max(0.0, float(raw_amt)))
+            if mode == "add":
+                target_val = round_money(cur_val + amt)
+                action_word = f"Added {format_money(amt, self._sym())} to Cash in Hand"
+            elif mode == "delete":
+                target_val = round_money(max(0.0, cur_val - amt)) if amt > 0 else 0.0
+                action_word = (
+                    f"Removed {format_money(amt, self._sym())} from Cash in Hand"
+                    if amt > 0
+                    else "Cleared Cash in Hand to 0.00"
+                )
+            else:
+                target_val = amt
+                action_word = f"Corrected Cash in Hand to {format_money(target_val, self._sym())}"
+
             now = now_ms()
             dev_id = self.data["settings"]["deviceId"]
             hand_acct = next(
@@ -1086,15 +1092,13 @@ class ClearBudgetDesktopApp:
                 None,
             )
             if hand_acct is None:
-                # Account for any unattached cash transactions so live Cash in Hand equals exact target_val
-                unattached_delta = round_money(cur_val)
                 self.data.setdefault("banks", []).append(
                     {
                         "id": generate_id("bank"),
                         "accountType": "Cash in Hand",
                         "name": "Cash in Hand",
                         "last4": "",
-                        "anchorBalance": round_money(target_val - unattached_delta),
+                        "anchorBalance": round_money(target_val - cur_val),
                         "anchorDate": "",
                         "address": "",
                         "phone": "",
@@ -1110,7 +1114,129 @@ class ClearBudgetDesktopApp:
                 hand_acct["anchorBalance"] = round_money(cur_anchor + (target_val - cur_val))
                 hand_acct["updatedAt"] = now
                 hand_acct["deviceId"] = dev_id
-            self.persist(f"Updated Cash in Hand to {format_money(target_val, self._sym())}.")
+            self.persist(f"{action_word} (Now: {format_money(target_val, self._sym())}).")
+            return target_val
+
+        self._apply_cash_in_hand_change = _apply_cash_in_hand_change
+
+        def edit_cash_in_hand() -> None:
+            sym = self._sym()
+            sym_clean = sym.strip() or "$"
+            acct_bal = compute_account_balances(self.data)
+            cur_val = round_money(float(acct_bal.get("cashInHandTotal", 0.0)))
+
+            dlg, d_outer = self._create_themed_dialog("Cash in Hand Editor", 520, 325, parent=win)
+            d_body = tk.Frame(d_outer, bg=SURFACE)
+            d_body.pack(fill="both", expand=True, padx=16, pady=12)
+
+            tk.Label(
+                d_body,
+                text=f"Current Cash in Hand: {format_money(cur_val, sym)}",
+                bg=SURFACE,
+                fg=ACCENT,
+                font=self._font(2, bold=True),
+            ).pack(anchor="w", pady=(0, 8))
+
+            mode_var = tk.StringVar(value="correction")
+            amt_var = tk.StringVar(value=f"{max(0.0, cur_val):.2f}")
+            mode_row = tk.Frame(d_body, bg=SURFACE)
+            mode_row.pack(fill="x", pady=(0, 8))
+
+            hint_lbl = tk.Label(d_body, text="", bg=SURFACE, fg=MUTED, font=self._font(-2), anchor="w", wraplength=470, justify="left")
+            hint_lbl.pack(fill="x", pady=(0, 8))
+
+            inp_row = tk.Frame(d_body, bg=SURFACE)
+            inp_row.pack(fill="x", pady=(0, 6))
+            amt_lbl = tk.Label(inp_row, text=f"Amount ({sym_clean}):", bg=SURFACE, fg=FG, font=self._font(0, bold=True))
+            amt_lbl.pack(side="left", padx=(0, 10))
+            e_amt = self._entry(inp_row, amt_var, width=22)
+            e_amt.pack(side="left", fill="x", expand=True)
+
+            preview_lbl = tk.Label(d_body, text="", bg=SURFACE2, fg=BORDER, font=self._font(-1, bold=True), anchor="w", padx=8, pady=5)
+            preview_lbl.pack(fill="x", pady=(4, 10))
+
+            btn_corr: OvalButton
+            btn_add: OvalButton
+            btn_del: OvalButton
+
+            def _parse_amt() -> float | None:
+                cleaned = amt_var.get().replace("$", "").replace("€", "").replace("£", "").replace(",", "").strip()
+                if cleaned == "":
+                    return 0.0
+                try:
+                    v = float(cleaned)
+                    return round_money(v) if v >= 0 else None
+                except ValueError:
+                    return None
+
+            def update_preview(*_a: Any) -> None:
+                v = _parse_amt()
+                m = mode_var.get()
+                if v is None:
+                    preview_lbl.config(text="Enter a valid non-negative number (0 or 0.00 allowed).", fg=DANGER)
+                    return
+                if m == "add":
+                    nxt = round_money(cur_val + v)
+                    preview_lbl.config(text=f"New Cash in Hand: {format_money(cur_val, sym)} + {format_money(v, sym)} = {format_money(nxt, sym)}", fg=ACCENT)
+                elif m == "delete":
+                    nxt = round_money(max(0.0, cur_val - v)) if v > 0 else 0.0
+                    lbl_txt = (
+                        f"New Cash in Hand: {format_money(cur_val, sym)} − {format_money(v, sym)} = {format_money(nxt, sym)}"
+                        if v > 0
+                        else f"New Cash in Hand: {format_money(0.0, sym)} (Reset / Clear to 0.00)"
+                    )
+                    preview_lbl.config(text=lbl_txt, fg=WARN)
+                else:
+                    preview_lbl.config(text=f"New Cash in Hand (Correction): {format_money(v, sym)}", fg=BORDER)
+
+            def set_mode(m: str) -> None:
+                mode_var.set(m)
+                btn_corr.set_role("tab_active" if m == "correction" else "tab")
+                btn_add.set_role("tab_active" if m == "add" else "tab")
+                btn_del.set_role("danger" if m == "delete" else "tab")
+                if m == "correction":
+                    amt_lbl.config(text=f"Exact Cash ({sym_clean}):")
+                    hint_lbl.config(text="1) Correction — Replace Cash in Hand with the exact amount you currently have (0.00 allowed).")
+                    amt_var.set(f"{max(0.0, cur_val):.2f}")
+                elif m == "add":
+                    amt_lbl.config(text=f"Add Cash ({sym_clean}):")
+                    hint_lbl.config(text="2) Add — Add this amount on top of your current Cash in Hand.")
+                    amt_var.set("")
+                else:
+                    amt_lbl.config(text=f"Delete Cash ({sym_clean}):")
+                    hint_lbl.config(text="3) Delete — Subtract this amount from Cash in Hand (leave 0 or blank to clear Cash in Hand to $0.00).")
+                    amt_var.set("")
+                update_preview()
+                e_amt.focus_set()
+
+            btn_corr = self._btn(mode_row, "1) Correction", lambda: set_mode("correction"), role="tab_active", small=True)
+            btn_add = self._btn(mode_row, "2) Add", lambda: set_mode("add"), role="tab", small=True)
+            btn_del = self._btn(mode_row, "3) Delete", lambda: set_mode("delete"), role="tab", small=True)
+            btn_corr.pack(side="left", padx=(0, 6))
+            btn_add.pack(side="left", padx=(0, 6))
+            btn_del.pack(side="left")
+
+            amt_var.trace_add("write", update_preview)
+
+            def do_save(_e: Any = None) -> None:
+                v = _parse_amt()
+                if v is None:
+                    self._error("Invalid Amount", "Please enter a valid amount (0 or 0.00 allowed).", parent=dlg)
+                    return
+                dlg.destroy()
+                _apply_cash_in_hand_change(mode_var.get(), v)
+
+            def do_clear_zero() -> None:
+                dlg.destroy()
+                _apply_cash_in_hand_change("delete", 0.0)
+
+            btns = tk.Frame(d_body, bg=SURFACE)
+            btns.pack(fill="x", side="bottom")
+            self._btn(btns, "Cancel", dlg.destroy, small=True).pack(side="left")
+            self._btn(btns, f"Clear to {format_money(0.0, sym)}", do_clear_zero, danger=True, small=True).pack(side="left", padx=(8, 0))
+            self._btn(btns, "Apply", do_save, primary=True, small=True).pack(side="right")
+            e_amt.bind_entry("<Return>", do_save)
+            set_mode("correction")
 
         def _edit_account_group_balance(
             title: str,
