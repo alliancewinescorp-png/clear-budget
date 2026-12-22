@@ -324,9 +324,36 @@ def create_default_categories(device_id: str) -> list[dict[str, Any]]:
     return base_cats
 
 
+def _dedupe_active_categories_by_id(cats: list[dict[str, Any]], ts: int) -> bool:
+    """Ensure no two active categories share the same id (fixes duplicate Treeview iid crashes)."""
+    seen: dict[str, dict[str, Any]] = {}
+    to_remove: list[int] = []
+    for idx, c in enumerate(cats):
+        if c.get("deletedAt"):
+            continue
+        cid = str(c.get("id") or "").strip()
+        if not cid:
+            continue
+        if cid in seen:
+            kept = seen[cid]
+            b_dup = float(c.get("monthlyBudget", 0.0) or 0.0)
+            b_kept = float(kept.get("monthlyBudget", 0.0) or 0.0)
+            if b_dup > b_kept:
+                kept["monthlyBudget"] = b_dup
+                kept["updatedAt"] = ts
+            to_remove.append(idx)
+        else:
+            seen[cid] = c
+    if not to_remove:
+        return False
+    for idx in reversed(to_remove):
+        cats.pop(idx)
+    return True
+
+
 def ensure_regular_expense_categories(data: dict[str, Any]) -> bool:
     """
-    One-time non-destructive migration (V5) aligning existing vaults to the
+    One-time non-destructive migration (V5-V9) aligning existing vaults to the
     Budget Statement layout:
       - Fixed / Recurring: Mortgage/Rent, Car Loan/Lease, Other Loan(s),
         Hired Help, Memberships, Cable TV, Web Access/Internet Svc, Phone
@@ -334,13 +361,14 @@ def ensure_regular_expense_categories(data: dict[str, Any]) -> bool:
     Preserves all existing user budgets, custom categories, and transactions.
     """
     settings = data.setdefault("settings", {})
-    if settings.get("regularCategoriesSeededV8"):
-        return False
     cats = data.setdefault("categories", [])
+    ts = now_ms()
+    deduped = _dedupe_active_categories_by_id(cats, ts)
+    if settings.get("regularCategoriesSeededV9"):
+        return deduped
     txs = data.setdefault("transactions", [])
     by_id = {str(c.get("id", "")): c for c in cats}
     dev_id = str(settings.get("deviceId") or "dev_local")
-    ts = now_ms()
 
     # Merge legacy cat_meals into cat_dining ("Restaurants/Meals") so there are no duplicate dining rows
     meals_c = by_id.get("cat_meals")
@@ -425,24 +453,24 @@ def ensure_regular_expense_categories(data: dict[str, Any]) -> bool:
                 existing_c.setdefault("fixedSubType", default_sub)
             existing_c["updatedAt"] = ts
         else:
-            cats.append(
-                {
-                    "id": cid,
-                    "name": name,
-                    "emoji": emoji,
-                    "color": color,
-                    "monthlyBudget": 0.0,
-                    "rollover": False,
-                    "kind": "expense",
-                    "isFixedCost": True,
-                    "budgetGroup": "fixed",
-                    "fixedKind": fkind,
-                    "frequency": "monthly",
-                    "fixedSubType": default_sub,
-                    "updatedAt": ts,
-                    "deviceId": dev_id,
-                }
-            )
+            new_fx = {
+                "id": cid,
+                "name": name,
+                "emoji": emoji,
+                "color": color,
+                "monthlyBudget": 0.0,
+                "rollover": False,
+                "kind": "expense",
+                "isFixedCost": True,
+                "budgetGroup": "fixed",
+                "fixedKind": fkind,
+                "frequency": "monthly",
+                "fixedSubType": default_sub,
+                "updatedAt": ts,
+                "deviceId": dev_id,
+            }
+            cats.append(new_fx)
+            by_id[cid] = new_fx
         active_names.add(name.lower())
 
     # Ensure all standard Regular Expense categories (GENERAL, TAXES, INSURANCE, HOME, VEHICLE) exist
@@ -458,21 +486,21 @@ def ensure_regular_expense_categories(data: dict[str, Any]) -> bool:
             existing_c["budgetGroup"] = bgrp
             existing_c["updatedAt"] = ts
         else:
-            cats.append(
-                {
-                    "id": cid,
-                    "name": name,
-                    "emoji": emoji,
-                    "color": color,
-                    "monthlyBudget": budget,
-                    "rollover": rollover,
-                    "kind": "expense",
-                    "isFixedCost": False,
-                    "budgetGroup": bgrp,
-                    "updatedAt": ts,
-                    "deviceId": dev_id,
-                }
-            )
+            new_reg = {
+                "id": cid,
+                "name": name,
+                "emoji": emoji,
+                "color": color,
+                "monthlyBudget": budget,
+                "rollover": rollover,
+                "kind": "expense",
+                "isFixedCost": False,
+                "budgetGroup": bgrp,
+                "updatedAt": ts,
+                "deviceId": dev_id,
+            }
+            cats.append(new_reg)
+            by_id[cid] = new_reg
         active_names.add(name.lower())
 
     settings["regularCategoriesSeeded"] = True
@@ -545,10 +573,13 @@ def ensure_regular_expense_categories(data: dict[str, Any]) -> bool:
                 }
             )
 
+    _dedupe_active_categories_by_id(cats, ts)
+
     settings["regularCategoriesSeededV5"] = True
     settings["regularCategoriesSeededV6"] = True
     settings["regularCategoriesSeededV7"] = True
     settings["regularCategoriesSeededV8"] = True
+    settings["regularCategoriesSeededV9"] = True
     return True
 
 

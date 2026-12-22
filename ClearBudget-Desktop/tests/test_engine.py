@@ -1661,9 +1661,10 @@ def test_four_cash_categories_individual_brokerage_ira_stock_trades_and_budget_d
     ira_sale_items = get_budget_row_transactions(data, "tx_income", item_name="Stock Sales (IRA)", period_mode="monthly", month_key="2026-12")
     assert [t["id"] for t in ira_sale_items] == ["tx_ira_sell"]
 
-    # Verify V8 migration upgrades legacy cat_stock_purchases cleanly
+    # Verify V8/V9 migration upgrades legacy cat_stock_purchases cleanly WITHOUT creating duplicates
     old_vault = create_empty_data("Legacy")
     old_vault["settings"]["regularCategoriesSeededV8"] = False
+    old_vault["settings"]["regularCategoriesSeededV9"] = False
     old_vault["categories"] = [c for c in old_vault["categories"] if c["id"] not in ("cat_stock_purchases_brokerage", "cat_stock_purchases_ira")]
     old_vault["categories"].append(
         {"id": "cat_stock_purchases", "name": "Stock Purchases", "monthlyBudget": 200.0, "kind": "expense", "isFixedCost": False, "updatedAt": 1, "deviceId": "d"}
@@ -1672,10 +1673,19 @@ def test_four_cash_categories_individual_brokerage_ira_stock_trades_and_budget_d
         {"id": "tx_old_stk", "date": "2026-12-01", "merchant": "NVDA", "amount": 200.0, "type": "expense", "categoryId": "cat_stock_purchases", "updatedAt": 2, "deviceId": "d"}
     )
     assert ensure_regular_expense_categories(old_vault) is True
-    active_ids = {c["id"] for c in old_vault["categories"] if not c.get("deletedAt")}
-    assert "cat_stock_purchases_brokerage" in active_ids
-    assert "cat_stock_purchases_ira" in active_ids
+    active_id_list = [c["id"] for c in old_vault["categories"] if not c.get("deletedAt")]
+    assert active_id_list.count("cat_stock_purchases_brokerage") == 1
+    assert active_id_list.count("cat_stock_purchases_ira") == 1
     assert old_vault["transactions"][0]["categoryId"] == "cat_stock_purchases_brokerage"
+
+    # Verify already-duplicated vault (from prior V8 run) self-heals on load and keeps highest budget
+    old_vault["categories"].append(
+        {"id": "cat_stock_purchases_brokerage", "name": "Stock Purchases (Brokerage)", "monthlyBudget": 350.0, "kind": "expense", "isFixedCost": False, "budgetGroup": "general", "updatedAt": 3, "deviceId": "d"}
+    )
+    assert ensure_regular_expense_categories(old_vault) is True
+    healed_brok = [c for c in old_vault["categories"] if not c.get("deletedAt") and c["id"] == "cat_stock_purchases_brokerage"]
+    assert len(healed_brok) == 1
+    assert healed_brok[0]["monthlyBudget"] == 350.0
 
 
 

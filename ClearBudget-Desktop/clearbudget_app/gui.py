@@ -1841,10 +1841,18 @@ class ClearBudgetDesktopApp:
                 text=f"Projected Net: {_fmt_signed(pnl['netBudgeted'], sym)}  ·  Savings Rate: {pnl['savingsRateActualPct']:.1f}%"
             )
 
+            def _unique_iid(base: str) -> str:
+                if not tree.exists(base):
+                    return base
+                n = 2
+                while tree.exists(f"{base}__dup{n}"):
+                    n += 1
+                return f"{base}__dup{n}"
+
             # SECTION 1: INCOME / REVENUES
             tree.insert("", "end", iid="hdr_inc", values=("", "INCOME / REVENUES", "", "", ""), tags=("sec_hdr",))
             for idx, r in enumerate(pnl["incomeCategoryRows"]):
-                iid = f"inc::{idx}::{r['id']}"
+                iid = _unique_iid(f"inc::{idx}::{r['id']}")
                 row_meta[iid] = r
                 tag = ("under_bud",) if r["statusLevel"] == "under" else (("near_bud",) if r["statusLevel"] == "near" else ())
                 tree.insert(
@@ -1880,7 +1888,7 @@ class ClearBudgetDesktopApp:
             for r in pnl["fixedExpenseRows"]:
                 if not show_z and r["budgeted"] == 0 and r["actual"] == 0:
                     continue
-                iid = f"fexp::{r['id']}"
+                iid = _unique_iid(f"fexp::{r['id']}")
                 row_meta[iid] = r
                 st_lvl = r["statusLevel"]
                 tags = ("over_bud",) if st_lvl == "over" else (("near_bud",) if st_lvl == "near" else (("under_bud",) if st_lvl == "under" else ()))
@@ -1922,7 +1930,7 @@ class ClearBudgetDesktopApp:
                     continue
                 tree.insert("", "end", iid=f"grp::{g_key}", values=(grp["groupTitle"], "", "", "", ""), tags=("grp_hdr",))
                 for idx, r in enumerate(vis_rows):
-                    iid = f"rexp::{g_key}::{r['id'] or idx}"
+                    iid = _unique_iid(f"rexp::{g_key}::{r['id'] or idx}")
                     row_meta[iid] = r
                     st_lvl = r["statusLevel"]
                     tags = ("over_bud",) if st_lvl == "over" else (("near_bud",) if st_lvl == "near" else (("under_bud",) if st_lvl == "under" else ()))
