@@ -127,8 +127,8 @@ class ClearBudgetDesktopApp:
         self.root.title(
             f"ClearBudget Desktop v{__version__} — 100% Local · Zero Cloud · Zero Cookies"
         )
-        self.root.geometry("460x625")
-        self.root.minsize(430, 590)
+        self.root.geometry("460x675")
+        self.root.minsize(430, 640)
         self.root.configure(bg=BG)
 
         self.vault_dir = get_default_vault_dir()
@@ -692,6 +692,7 @@ class ClearBudgetDesktopApp:
             ("EXPENSES / INCOME", self.open_expenses_income_menu, "standard"),
             ("LOG TRANSFERS", self.open_log_transfer_dialog, "standard"),
             ("VIEW ALL EXPENSES (CASH/CC/DEBIT/BROK)", self.open_all_expenses_window, "standard"),
+            ("VIEW ALL CASH IN HAND TRANSACTIONS", self.open_cash_in_hand_transactions_window, "standard"),
             ("VIEW ALL DEBIT / BANKING TRANSACTIONS", self.open_banking_window, "standard"),
             ("VIEW CC TRANSACTIONS", self.open_credit_cards_window, "standard"),
             ("SETTINGS", self.open_settings_menu, "standard"),
@@ -2920,6 +2921,261 @@ class ClearBudgetDesktopApp:
         self._register_window_refresher(win, refresh_all_exp)
         refresh_all_exp()
 
+    def open_cash_in_hand_transactions_window(self) -> None:
+        """
+        Dedicated window listing all Cash in Hand transactions (both cash expenses and cash income),
+        with live Cash in Hand balance summary, search/filter, inline edit/delete, receipt view, and CSV export.
+        """
+        win, outer = self._create_themed_dialog(
+            "View All Cash in Hand Transactions",
+            1060,
+            640,
+            resizable=True,
+            modal=False,
+            singleton_key="view_cash_in_hand_txs",
+        )
+        if getattr(win, "_built", False):
+            self.refresh_all()
+            return
+        setattr(win, "_built", True)
+
+        body = tk.Frame(outer, bg=SURFACE)
+        body.pack(fill="both", expand=True, padx=10, pady=8)
+
+        ctrl_card = self._card(body, bg=BG, border_color=CTRL_BORDER, parent_bg=SURFACE)
+        ctrl_card.pack(fill="x", pady=(0, 8))
+
+        filter_var = tk.StringVar(value="All Cash")
+        search_var = tk.StringVar(value="")
+        sort_state: dict[str, Any] = {"col": "date", "desc": True}
+
+        r1 = tk.Frame(ctrl_card.body, bg=BG)
+        r1.pack(fill="x", padx=6, pady=4)
+        tk.Label(r1, text="Show:", bg=BG, fg=MUTED, font=self._font(-1, bold=True)).pack(side="left", padx=(0, 4))
+        self._dropdown(
+            r1,
+            filter_var,
+            ["All Cash", "Expenses Only", "Income Only"],
+            width=15,
+            on_select=lambda _v: refresh_cash_txs(),
+        ).pack(side="left", padx=(0, 12))
+        tk.Label(r1, text="Search:", bg=BG, fg=MUTED, font=self._font(-1, bold=True)).pack(side="left", padx=(0, 4))
+        e_search = self._entry(r1, search_var, width=26)
+        e_search.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        e_search.bind_entry("<KeyRelease>", lambda _e: refresh_cash_txs())
+
+        sum_lbl = tk.Label(
+            body,
+            text="",
+            bg=SURFACE2,
+            fg=ACCENT,
+            font=self._font(-1, bold=True),
+            anchor="w",
+            padx=10,
+            pady=6,
+        )
+        sum_lbl.pack(fill="x", pady=(0, 8))
+
+        cols = ("date", "kind", "merchant", "category", "notes", "amount")
+        col_labels = {
+            "date": "Date",
+            "kind": "Type",
+            "merchant": "Paid To / From",
+            "category": "Category",
+            "notes": "Notes / Receipt",
+            "amount": "Amount",
+        }
+        tree_wrap = tk.Frame(body, bg=SURFACE)
+        tree_wrap.pack(fill="both", expand=True, pady=(0, 8))
+        tree = ttk.Treeview(tree_wrap, columns=cols, show="headings", selectmode="browse")
+        widths = {"date": 100, "kind": 90, "merchant": 240, "category": 180, "notes": 250, "amount": 115}
+        for c in cols:
+            tree.heading(c, text=col_labels[c], command=lambda col=c: on_sort(col))
+            tree.column(c, width=widths[c], anchor="e" if c == "amount" else "w")
+        sb = ttk.Scrollbar(tree_wrap, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=sb.set)
+        tree.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        tree.tag_configure("inc_row", foreground=ACCENT)
+        tree.tag_configure("exp_row", foreground=FG)
+
+        displayed_txs: list[dict[str, Any]] = []
+
+        def on_sort(col: str) -> None:
+            if sort_state["col"] == col:
+                sort_state["desc"] = not sort_state["desc"]
+            else:
+                sort_state["col"] = col
+                sort_state["desc"] = col in ("date", "amount")
+            refresh_cash_txs()
+
+        def refresh_cash_txs() -> None:
+            sym = self._sym()
+            cat_map = {c["id"]: c["name"] for c in self.data.get("categories", []) if not c.get("deletedAt")}
+            cash_bank_ids = {
+                b["id"]
+                for b in self.data.get("banks", [])
+                if not b.get("deletedAt") and str(b.get("accountType", "")).strip() == "Cash in Hand"
+            }
+            bal_info = compute_account_balances(self.data)
+            cash_bal = float(bal_info.get("cashInHandTotal", 0.0))
+
+            flt = filter_var.get().strip()
+            q = search_var.get().strip().lower()
+            rows: list[tuple[dict[str, Any], str, str, str, float]] = []
+            tot_in = 0.0
+            tot_out = 0.0
+            for t in self.data.get("transactions", []):
+                if t.get("deletedAt"):
+                    continue
+                pm = str(t.get("paymentMethod") or "").strip().lower()
+                bid = str(t.get("bankId") or "")
+                is_cash = (pm == "cash") or (bid in cash_bank_ids and pm not in ("credit", "debit", "check", "ach", "wire"))
+                if not is_cash:
+                    continue
+                ttype = str(t.get("type") or "expense").lower()
+                if flt == "Expenses Only" and ttype != "expense":
+                    continue
+                if flt == "Income Only" and ttype != "income":
+                    continue
+                amt = float(t.get("amount", 0.0))
+                if ttype == "income":
+                    tot_in += amt
+                else:
+                    tot_out += amt
+                cat_nm = (
+                    str(t.get("incomeKind") or cat_map.get(t.get("categoryId", ""), "Income"))
+                    if ttype == "income"
+                    else cat_map.get(t.get("categoryId", ""), "Misc")
+                )
+                kind_lbl = "Income" if ttype == "income" else "Expense"
+                note_txt = str(t.get("notes") or t.get("paymentLabel") or "")
+                if t.get("receiptId"):
+                    note_txt = f"📎 {note_txt}" if note_txt else "📎 Receipt"
+                if q:
+                    hay = f"{t.get('date', '')} {t.get('merchant', '')} {cat_nm} {note_txt} {kind_lbl}".lower()
+                    if q not in hay:
+                        continue
+                rows.append((t, kind_lbl, cat_nm, note_txt, amt))
+
+            scol = sort_state["col"]
+            sdesc = bool(sort_state["desc"])
+            if scol == "date":
+                rows.sort(key=lambda r: (r[0].get("date", ""), r[0].get("updatedAt", 0)), reverse=sdesc)
+            elif scol == "kind":
+                rows.sort(key=lambda r: r[1].lower(), reverse=sdesc)
+            elif scol == "merchant":
+                rows.sort(key=lambda r: str(r[0].get("merchant", "")).lower(), reverse=sdesc)
+            elif scol == "category":
+                rows.sort(key=lambda r: r[2].lower(), reverse=sdesc)
+            elif scol == "notes":
+                rows.sort(key=lambda r: r[3].lower(), reverse=sdesc)
+            elif scol == "amount":
+                rows.sort(key=lambda r: r[4], reverse=sdesc)
+
+            for item in tree.get_children():
+                tree.delete(item)
+            displayed_txs.clear()
+            for t, kind_lbl, cat_nm, note_txt, amt in rows:
+                displayed_txs.append(t)
+                sign_amt = f"+{format_money(amt, sym)}" if kind_lbl == "Income" else f"-{format_money(amt, sym)}"
+                tree.insert(
+                    "",
+                    "end",
+                    iid=t["id"],
+                    values=(t.get("date", ""), kind_lbl, t.get("merchant", ""), cat_nm, note_txt, sign_amt),
+                    tags=("inc_row" if kind_lbl == "Income" else "exp_row",),
+                )
+
+            self._update_sort_headings(tree, col_labels, scol, sdesc)
+            sum_lbl.config(
+                text=(
+                    f"Cash in Hand Balance: {format_money(cash_bal, sym)}   ·   "
+                    f"Entries Shown: {len(rows)}   ·   "
+                    f"Cash In: +{format_money(tot_in, sym)}   ·   "
+                    f"Cash Out: -{format_money(tot_out, sym)}"
+                )
+            )
+
+        def edit_sel(_e: Any = None) -> None:
+            sel = tree.selection()
+            if not sel:
+                self._info("Select a Transaction", "Click a Cash in Hand transaction first to edit it.", parent=win)
+                return
+            tx = next((t for t in self.data.get("transactions", []) if t["id"] == sel[0] and not t.get("deletedAt")), None)
+            if not tx:
+                return
+            if str(tx.get("type", "expense")).lower() == "income":
+                self.open_add_income_dialog(existing=tx, parent=win)
+            else:
+                self.open_enter_expense_dialog(existing=tx, parent=win)
+
+        def del_sel() -> None:
+            sel = tree.selection()
+            if not sel:
+                self._info("Select a Transaction", "Click a Cash in Hand transaction first to delete it.", parent=win)
+                return
+            tx = next((t for t in self.data.get("transactions", []) if t["id"] == sel[0] and not t.get("deletedAt")), None)
+            if not tx:
+                return
+            if not self._ask_yesno(
+                "Delete Cash Transaction",
+                f"Delete '{tx['merchant']}' ({format_money(tx['amount'], self._sym())})?",
+                warning=True,
+                parent=win,
+            ):
+                return
+            now = now_ms()
+            tx["deletedAt"] = now
+            tx["updatedAt"] = now
+            self.persist(f"Deleted Cash in Hand transaction '{tx['merchant']}'.")
+
+        def export_shown_csv() -> None:
+            if not displayed_txs:
+                self._info("Nothing to Export", "No Cash in Hand transactions match the current view.", parent=win)
+                return
+            out = filedialog.asksaveasfilename(
+                parent=win,
+                title=f"Export {len(displayed_txs)} Cash in Hand Transactions to CSV",
+                defaultextension=".csv",
+                initialfile=f"clearbudget-cash-in-hand-{today_iso()}.csv",
+                filetypes=[("CSV Spreadsheet", "*.csv")],
+            )
+            if not out:
+                return
+            cnt = export_transactions_csv(self.data, Path(out), transactions=displayed_txs)
+            self._info("Export Complete", f"Saved {cnt} Cash in Hand transactions to:\n{out}", parent=win)
+
+        def add_cash_expense() -> None:
+            self.open_enter_expense_dialog(parent=win)
+            if hasattr(self, "_expense_pm_var"):
+                self._expense_pm_var.set("Cash in Hand")
+            if hasattr(self, "_expense_sync_method"):
+                self._expense_sync_method("Cash in Hand")
+
+        tree.bind("<Double-1>", edit_sel)
+
+        foot = tk.Frame(body, bg=SURFACE)
+        foot.pack(fill="x")
+        self._btn(foot, "+ Add Cash Expense", add_cash_expense, primary=True, small=True).pack(side="left", padx=(0, 6))
+        self._btn(foot, "Edit Entry", edit_sel, small=True).pack(side="left", padx=(0, 6))
+        self._btn(foot, "Recategorize", lambda: self._recategorize_from_tree(tree, parent=win), small=True).pack(
+            side="left", padx=(0, 6)
+        )
+        self._btn(
+            foot,
+            "View Receipt",
+            lambda: (tree.selection() and self._open_receipt_viewer_for_tx_id(tree.selection()[0], parent=win)),
+            small=True,
+        ).pack(side="left", padx=(0, 6))
+        self._btn(foot, "Download CSV", export_shown_csv, small=True).pack(side="left")
+        self._btn(foot, "Close", win.destroy, small=True).pack(side="right", padx=(6, 0))
+        self._btn(foot, "Delete Entry", del_sel, danger=True, small=True).pack(side="right")
+
+        self._cash_in_hand_tree = tree
+        self._register_window_refresher(win, refresh_cash_txs)
+        refresh_cash_txs()
+
     # ------------------------------------------------------------------
     # Shared Sorting, Instrument Formatting & Receipt Viewer Helpers
     # ------------------------------------------------------------------
@@ -3038,7 +3294,7 @@ class ClearBudgetDesktopApp:
             if is_edit_rec
             else ("Edit Expense" if existing else "Enter Expense")
         )
-        win, outer = self._create_themed_dialog(dlg_title, 720, 695, parent=parent)
+        win, outer = self._create_themed_dialog(dlg_title, 740, 735, parent=parent)
         body = tk.Frame(outer, bg=SURFACE)
         body.pack(fill="both", expand=True, padx=16, pady=12)
 
@@ -3082,105 +3338,160 @@ class ClearBudgetDesktopApp:
             [c for c in self.data.get("creditCards", []) if not c.get("deletedAt")],
             key=lambda c: format_card_label(c).lower(),
         )
-        bank_id_by_label = {format_account_label(b): b["id"] for b in active_banks}
         bank_obj_by_id = {b["id"]: b for b in active_banks}
-        card_id_by_label = {format_card_label(c): c["id"] for c in active_cards}
+        card_obj_by_id = {c["id"]: c for c in active_cards}
 
-        cash_hand_labels = [
-            format_account_label(b) for b in active_banks if str(b.get("accountType", "")).strip() == "Cash in Hand"
-        ] or ["Cash in Hand (Wallet)"]
-        debit_bank_labels = (
-            [format_account_label(b) for b in active_banks if str(b.get("accountType", "")).strip() == "Debit"]
-            + [format_account_label(b) for b in active_banks if str(b.get("accountType", "")).strip() in ("Checking", "Savings", "Brokerage", "Brokerage Cash")]
-        ) or ["Add Debit / Bank Account in Accounts & Cards"]
-        bank_only_labels = [
-            format_account_label(b) for b in active_banks if str(b.get("accountType", "")).strip() in ("Checking", "Savings", "Debit", "CD")
-        ] or list(bank_id_by_label.keys()) or ["Add Bank Account in Accounts & Cards"]
-        all_non_cc_labels = list(bank_id_by_label.keys()) or ["Add Account in Accounts & Cards"]
-        brok_labels = [
-            format_account_label(b) for b in active_banks if str(b.get("accountType", "")).strip() in ("Brokerage", "Brokerage Cash")
-        ] or ["Add Brokerage Cash Account in Accounts & Cards"]
-        ira_labels = [
-            format_account_label(b) for b in active_banks if str(b.get("accountType", "")).strip() == "IRA"
-        ] or ["Add IRA Account in Accounts & Cards"]
-        credit_card_labels = list(card_id_by_label.keys()) or ["Add Credit Card in Accounts & Cards"]
-        entity_all_labels = (
-            [f"{lbl} [Account]" for lbl in bank_id_by_label.keys()]
-            + [f"{lbl} [Credit Card]" for lbl in card_id_by_label.keys()]
-        ) or ["Add Account or Card in Accounts & Cards"]
-
-        pm_choices = [
-            "Cash in Hand",
-            "Debit Card",
-            "Credit Card",
-            "Bank / Check",
-            "ACH",
-            "Wire",
-            "Brokerage Cash",
-            "IRA Cash",
+        cash_hand_banks = [b for b in active_banks if str(b.get("accountType", "")).strip() == "Cash in Hand"]
+        cash_hand_id = cash_hand_banks[0]["id"] if cash_hand_banks else ""
+        debit_banks = (
+            [b for b in active_banks if str(b.get("accountType", "")).strip() == "Debit"]
+            + [b for b in active_banks if str(b.get("accountType", "")).strip() in ("Brokerage Cash", "Brokerage")]
+        )
+        bank_check_banks = [
+            b for b in active_banks if str(b.get("accountType", "")).strip() in ("Checking", "Savings", "CD")
         ]
-        pm_to_code = {
-            "Cash in Hand": "cash",
-            "Cash": "cash",
-            "Debit Card": "debit",
-            "Credit Card": "credit",
-            "Bank / Check": "check",
-            "Check": "check",
-            "ACH": "ach",
-            "Wire": "wire",
-            "Brokerage Cash": "brokerage",
-            "IRA Cash": "ira",
-        }
-        code_to_pm = {
-            "cash": "Cash in Hand",
-            "debit": "Debit Card",
-            "credit": "Credit Card",
-            "check": "Bank / Check",
-            "ach": "ACH",
-            "wire": "Wire",
-            "brokerage": "Brokerage Cash",
-            "ira": "IRA Cash",
-        }
+        brok_cash_banks = [
+            b for b in active_banks if str(b.get("accountType", "")).strip() in ("Brokerage Cash", "Brokerage")
+        ]
+        ira_banks = [b for b in active_banks if str(b.get("accountType", "")).strip() == "IRA"]
+
+        # Build unified PAYMENT METHOD choices directly from user's accounts & cards
+        # (replaces the old separate "Entity / Card Used" dropdown)
+        pm_choices: list[str] = []
+        pm_entry_meta: dict[str, dict[str, str]] = {}
+
+        def _add_pm(label: str, mode: str, bank_id: str = "", card_id: str = "") -> None:
+            key = label
+            n = 2
+            while key in pm_entry_meta:
+                key = f"{label} ({n})"
+                n += 1
+            pm_choices.append(key)
+            pm_entry_meta[key] = {"mode": mode, "bankId": bank_id, "cardId": card_id, "label": key}
+
+        # 1) Cash in Hand (wallet cash only — never a brokerage/debit account)
+        _add_pm("Cash in Hand", "cash", bank_id=cash_hand_id)
+
+        # 2) Debit (Debit cards + Brokerage Cash debit accounts, e.g. Brokerage Debit)
+        if debit_banks:
+            for b in debit_banks:
+                _add_pm(f"Debit — {format_account_label(b)}", "debit", bank_id=b["id"])
+        else:
+            _add_pm("Debit Card", "debit")
+
+        # 3) Credit Cards
+        if active_cards:
+            for c in active_cards:
+                _add_pm(f"Credit Card — {format_card_label(c)}", "credit", card_id=c["id"])
+        else:
+            _add_pm("Credit Card", "credit")
+
+        # 4) Bank / Check
+        if bank_check_banks:
+            for b in bank_check_banks:
+                _add_pm(f"Bank / Check — {format_account_label(b)}", "check", bank_id=b["id"])
+        else:
+            _add_pm("Bank / Check", "check")
+
+        # 5) ACH (shows inline From / To dropdowns + Other transfer fields)
+        _add_pm("ACH", "ach")
+
+        # 6) Wire
+        wire_banks = bank_check_banks + brok_cash_banks
+        if wire_banks:
+            for b in wire_banks:
+                _add_pm(f"Wire — {format_account_label(b)}", "wire", bank_id=b["id"])
+        else:
+            _add_pm("Wire", "wire")
+
+        # 7) Brokerage Cash (direct brokerage purchases)
+        if brok_cash_banks:
+            for b in brok_cash_banks:
+                _add_pm(f"Brokerage Cash — {format_account_label(b)}", "brokerage", bank_id=b["id"])
+        else:
+            _add_pm("Brokerage Cash", "brokerage")
+
+        # 8) IRA Cash (direct IRA purchases)
+        if ira_banks:
+            for b in ira_banks:
+                _add_pm(f"IRA Cash — {format_account_label(b)}", "ira", bank_id=b["id"])
+        else:
+            _add_pm("IRA Cash", "ira")
+
+        # Build ACH From / To dropdown choices: Bank/Checking, Bank/Savings, Brokerage, IRA, Other
+        ach_choices: list[str] = []
+        ach_bank_id_by_label: dict[str, str] = {}
+
+        def _add_ach_opt(lbl: str, bid: str = "") -> None:
+            key = lbl
+            n = 2
+            while key in ach_bank_id_by_label:
+                key = f"{lbl} ({n})"
+                n += 1
+            ach_choices.append(key)
+            ach_bank_id_by_label[key] = bid
+
+        chk_banks = [b for b in active_banks if str(b.get("accountType", "")).strip() == "Checking"]
+        sav_banks = [b for b in active_banks if str(b.get("accountType", "")).strip() == "Savings"]
+        if chk_banks:
+            for b in chk_banks:
+                _add_ach_opt(f"Bank/Checking — {format_account_label(b)}", b["id"])
+        else:
+            _add_ach_opt("Bank/Checking", "")
+        if sav_banks:
+            for b in sav_banks:
+                _add_ach_opt(f"Bank/Savings — {format_account_label(b)}", b["id"])
+        else:
+            _add_ach_opt("Bank/Savings", "")
+        if brok_cash_banks:
+            for b in brok_cash_banks:
+                _add_ach_opt(f"Brokerage Acct — {format_account_label(b)}", b["id"])
+        else:
+            _add_ach_opt("Brokerage Acct", "")
+        if ira_banks:
+            for b in ira_banks:
+                _add_ach_opt(f"IRA Acct — {format_account_label(b)}", b["id"])
+        else:
+            _add_ach_opt("IRA Acct", "")
+        _add_ach_opt("Other", "")
+
+        def _find_pm_choice(code: str, bank_id: str = "", card_id: str = "") -> str:
+            c_low = (code or "").strip().lower()
+            if c_low == "card":
+                c_low = "debit" if (bank_id and not card_id) else "credit"
+            if c_low == "ach":
+                return "ACH"
+            if c_low == "cash":
+                return "Cash in Hand"
+            if card_id:
+                for lbl, m in pm_entry_meta.items():
+                    if m["cardId"] == card_id:
+                        return lbl
+            if bank_id:
+                for lbl, m in pm_entry_meta.items():
+                    if m["mode"] == c_low and m["bankId"] == bank_id:
+                        return lbl
+                for lbl, m in pm_entry_meta.items():
+                    if m["bankId"] == bank_id:
+                        return lbl
+            for lbl, m in pm_entry_meta.items():
+                if m["mode"] == c_low:
+                    return lbl
+            return pm_choices[0]
 
         init_code = str(src_obj.get("paymentMethod", "credit")).lower() if src_obj else "credit"
-        if init_code == "card":
-            init_code = "debit" if (src_obj and src_obj.get("bankId") and not src_obj.get("creditCardId")) else "credit"
-        if src_obj and src_obj.get("bankId") and src_obj["bankId"] in bank_obj_by_id:
-            b_atype = str(bank_obj_by_id[src_obj["bankId"]].get("accountType", "")).strip()
+        init_bid = str(src_obj.get("bankId", "") or "") if src_obj else ""
+        init_cid = str(src_obj.get("creditCardId", "") or "") if src_obj else ""
+        if init_bid and init_bid in bank_obj_by_id:
+            b_atype = str(bank_obj_by_id[init_bid].get("accountType", "")).strip()
             if init_code not in ("brokerage", "ira", "cash", "check", "ach", "wire", "debit"):
-                if b_atype == "Brokerage":
+                if b_atype in ("Brokerage", "Brokerage Cash"):
                     init_code = "brokerage"
                 elif b_atype == "IRA":
                     init_code = "ira"
                 elif b_atype == "Cash in Hand":
                     init_code = "cash"
-        init_pm_label = code_to_pm.get(init_code, "Credit Card")
-
-        init_bank_acct = debit_bank_labels[0]
-        init_credit_card = credit_card_labels[0]
-        init_cash_acct = cash_hand_labels[0]
-        init_brok_acct = brok_labels[0]
-        init_ira_acct = ira_labels[0]
-        init_entity_lbl = entity_all_labels[0]
-        if src_obj:
-            if src_obj.get("bankId"):
-                for lbl, bid in bank_id_by_label.items():
-                    if bid == src_obj["bankId"]:
-                        init_bank_acct = lbl
-                        if lbl in cash_hand_labels:
-                            init_cash_acct = lbl
-                        if lbl in brok_labels:
-                            init_brok_acct = lbl
-                        if lbl in ira_labels:
-                            init_ira_acct = lbl
-                        init_entity_lbl = f"{lbl} [Account]"
-                        break
-            if src_obj.get("creditCardId"):
-                for lbl, cid in card_id_by_label.items():
-                    if cid == src_obj["creditCardId"]:
-                        init_credit_card = lbl
-                        init_entity_lbl = f"{lbl} [Credit Card]"
-                        break
+        init_pm_label = _find_pm_choice(init_code, bank_id=init_bid, card_id=init_cid)
 
         init_date_val = (
             str(existing_recurring.get("startDate", today_iso()))
@@ -3191,8 +3502,19 @@ class ClearBudgetDesktopApp:
         paid_to_var = tk.StringVar(value=str(src_obj.get("merchant", "")) if src_obj else "")
         amt_var = tk.StringVar(value=f"{float(src_obj.get('amount', 0.0)):.2f}" if src_obj else "")
         pm_var = tk.StringVar(value=init_pm_label)
-        entity_sel_var = tk.StringVar(value=init_credit_card)
         check_num_var = tk.StringVar(value=str(src_obj.get("checkNumber", "")) if src_obj else "")
+
+        init_ach_from = str(src_obj.get("achFrom", "") or "") if src_obj else ""
+        if init_ach_from not in ach_choices:
+            init_ach_from = ach_choices[0]
+        init_ach_to = str(src_obj.get("achTo", "") or "") if src_obj else ""
+        if init_ach_to not in ach_choices:
+            init_ach_to = "Other" if len(ach_choices) > 1 else ach_choices[0]
+        ach_from_var = tk.StringVar(value=init_ach_from)
+        ach_to_var = tk.StringVar(value=init_ach_to)
+        ach_mediator_var = tk.StringVar(value=str(src_obj.get("achMediator", "") or "") if src_obj else "")
+        ach_acct_num_var = tk.StringVar(value=str(src_obj.get("achAccountNumber", "") or "") if src_obj else "")
+        ach_purpose_var = tk.StringVar(value=str(src_obj.get("achPurpose", "") or "") if src_obj else "")
 
         init_repeat = bool(
             (is_edit_rec and existing_recurring and existing_recurring.get("active", True))
@@ -3224,7 +3546,8 @@ class ClearBudgetDesktopApp:
             value="Receipt already attached." if receipt_holder["existingReceiptId"] else "Optional — scan or upload receipt offline."
         )
 
-        # Exact requested order: PAYMENT METHOD (top), ENTITY / CARD USED (right below it),
+        # Unified PAYMENT METHOD at top (no separate "Entity / Card Used" dropdown),
+        # optional ACH From/To + Other transfer fields right below when ACH is chosen,
         # then DATE (or FREQUENCY + DUE DAY for Fixed), TO, TYPE (+ Add/Edit/Del), AMOUNT, RECEIPT, REPEAT
         form = tk.Frame(body, bg=SURFACE)
         form.pack(fill="x", pady=(2, 4))
@@ -3235,23 +3558,75 @@ class ClearBudgetDesktopApp:
         tk.Label(form, text="PAYMENT METHOD:", bg=SURFACE, fg=FG, font=self._font(0, bold=True)).grid(
             row=0, column=0, sticky="w", pady=5, padx=(0, 12)
         )
+        pm_host = tk.Frame(form, bg=SURFACE)
+        pm_host.grid(row=0, column=1, sticky="ew", pady=5)
         pm_drop = self._dropdown(
-            form,
+            pm_host,
             pm_var,
             pm_choices,
             width=30,
             on_select=lambda v: callable(sync_method_ref.get("fn")) and sync_method_ref["fn"](v),
         )
-        pm_drop.grid(row=0, column=1, sticky="ew", pady=5)
+        pm_drop.pack(side="left", fill="x", expand=True)
+        chk_lbl = tk.Label(pm_host, text="Check #:", bg=SURFACE, fg=MUTED, font=self._font(-1))
+        chk_ent = self._entry(pm_host, check_num_var, width=10)
 
-        acct_lbl = tk.Label(form, text="ENTITY / CARD USED:", bg=SURFACE, fg=FG, font=self._font(0, bold=True))
-        acct_lbl.grid(row=1, column=0, sticky="w", pady=5, padx=(0, 12))
-        acct_host = tk.Frame(form, bg=SURFACE)
-        acct_host.grid(row=1, column=1, sticky="ew", pady=5)
-        entity_drop = self._dropdown(acct_host, entity_sel_var, credit_card_labels, width=28)
-        entity_drop.pack(side="left", fill="x", expand=True)
-        chk_lbl = tk.Label(acct_host, text="Check #:", bg=SURFACE, fg=MUTED, font=self._font(-1))
-        chk_ent = self._entry(acct_host, check_num_var, width=10)
+        # Inline ACH From / To + Other Transfer panel (only shown when PAYMENT METHOD == "ACH")
+        ach_panel = tk.Frame(form, bg=SURFACE)
+        ach_from_to_row = tk.Frame(ach_panel, bg=SURFACE)
+        ach_from_to_row.pack(fill="x", pady=(2, 4))
+        tk.Label(ach_from_to_row, text="FROM:", bg=SURFACE, fg=ACCENT, font=self._font(-1, bold=True)).pack(
+            side="left", padx=(0, 6)
+        )
+        ach_from_drop = self._dropdown(
+            ach_from_to_row,
+            ach_from_var,
+            ach_choices,
+            width=20,
+            on_select=lambda _v: callable(sync_method_ref.get("fn")) and sync_method_ref["fn"](),
+        )
+        ach_from_drop.pack(side="left", fill="x", expand=True, padx=(0, 10))
+        tk.Label(ach_from_to_row, text="TO:", bg=SURFACE, fg=ACCENT, font=self._font(-1, bold=True)).pack(
+            side="left", padx=(0, 6)
+        )
+        ach_to_drop = self._dropdown(
+            ach_from_to_row,
+            ach_to_var,
+            ach_choices,
+            width=20,
+            on_select=lambda _v: callable(sync_method_ref.get("fn")) and sync_method_ref["fn"](),
+        )
+        ach_to_drop.pack(side="left", fill="x", expand=True)
+
+        ach_other_box = tk.Frame(ach_panel, bg=SURFACE)
+        ach_other_r1 = tk.Frame(ach_other_box, bg=SURFACE)
+        ach_other_r1.pack(fill="x", pady=(2, 4))
+        tk.Label(
+            ach_other_r1, text="MEDIATING ENTITY:", bg=SURFACE, fg=FG, font=self._font(-1, bold=True)
+        ).pack(side="left", padx=(0, 6))
+        e_ach_med = self._entry(ach_other_r1, ach_mediator_var, width=20)
+        e_ach_med.pack(side="left", fill="x", expand=True, padx=(0, 10))
+        tk.Label(ach_other_r1, text="ACCT #:", bg=SURFACE, fg=FG, font=self._font(-1, bold=True)).pack(
+            side="left", padx=(0, 6)
+        )
+        e_ach_acct = self._entry(ach_other_r1, ach_acct_num_var, width=14)
+        e_ach_acct.pack(side="left")
+
+        ach_other_r2 = tk.Frame(ach_other_box, bg=SURFACE)
+        ach_other_r2.pack(fill="x", pady=(0, 2))
+        tk.Label(ach_other_r2, text="PURPOSE:", bg=SURFACE, fg=FG, font=self._font(-1, bold=True)).pack(
+            side="left", padx=(0, 6)
+        )
+        e_ach_purp = self._entry(ach_other_r2, ach_purpose_var, width=32)
+        e_ach_purp.pack(side="left", fill="x", expand=True)
+        tk.Label(
+            ach_other_box,
+            text="Mediating entity: e.g. Bank Name, PayPal, Venmo, Zelle. Enter recipient's name in TO below.",
+            bg=SURFACE,
+            fg=MUTED,
+            font=self._font(-2),
+            anchor="w",
+        ).pack(fill="x", pady=(0, 2))
 
         date_lbl = tk.Label(form, text="DATE:", bg=SURFACE, fg=FG, font=self._font(0, bold=True))
         e_date = self._entry(form, date_var, width=28)
@@ -3264,9 +3639,8 @@ class ClearBudgetDesktopApp:
         fx_due_lbl = tk.Label(form, text="DUE DAY / DATE:", bg=SURFACE, fg=FG, font=self._font(0, bold=True))
         e_fx_due = self._entry(form, fx_due_var, width=28)
 
-        tk.Label(form, text="TO:", bg=SURFACE, fg=FG, font=self._font(0, bold=True)).grid(
-            row=4, column=0, sticky="w", pady=5, padx=(0, 12)
-        )
+        to_lbl = tk.Label(form, text="TO:", bg=SURFACE, fg=FG, font=self._font(0, bold=True))
+        to_lbl.grid(row=4, column=0, sticky="w", pady=5, padx=(0, 12))
         e_paid = self._entry(form, paid_to_var, width=28)
         e_paid.grid(row=4, column=1, sticky="ew", pady=5)
 
@@ -3325,18 +3699,14 @@ class ClearBudgetDesktopApp:
             fx_due_var.set(due_txt)
             if not existing:
                 pm_c = str(cobj.get("defaultPaymentMethod") or "").lower()
-                if pm_c in code_to_pm:
-                    pm_var.set(code_to_pm[pm_c])
-                if cobj.get("defaultBankId"):
-                    for lbl, bid in bank_id_by_label.items():
-                        if bid == cobj["defaultBankId"]:
-                            entity_sel_var.set(lbl)
-                            break
-                elif cobj.get("defaultCreditCardId"):
-                    for lbl, cid in card_id_by_label.items():
-                        if cid == cobj["defaultCreditCardId"]:
-                            entity_sel_var.set(lbl)
-                            break
+                if pm_c or cobj.get("defaultBankId") or cobj.get("defaultCreditCardId"):
+                    pm_var.set(
+                        _find_pm_choice(
+                            pm_c or "credit",
+                            bank_id=str(cobj.get("defaultBankId") or ""),
+                            card_id=str(cobj.get("defaultCreditCardId") or ""),
+                        )
+                    )
 
         def on_type_selected(chosen: str) -> None:
             if exp_mode_var.get() == "fixed":
@@ -3344,9 +3714,9 @@ class ClearBudgetDesktopApp:
             else:
                 low_ch = chosen.strip().lower()
                 if "stock purchase" in low_ch and "ira" in low_ch:
-                    pm_var.set("IRA Cash")
+                    pm_var.set(_find_pm_choice("ira"))
                 elif "stock purchase" in low_ch:
-                    pm_var.set("Brokerage Cash")
+                    pm_var.set(_find_pm_choice("brokerage"))
             refresh_subtype_row()
             if callable(sync_method_ref.get("fn")):
                 sync_method_ref["fn"]()
@@ -3506,7 +3876,7 @@ class ClearBudgetDesktopApp:
                 date_lbl.grid(row=2, column=0, sticky="w", pady=5, padx=(0, 12))
                 e_date.grid(row=2, column=1, sticky="ew", pady=5)
                 mode_hint_lbl.config(
-                    text="Regular Day-to-Day Expense — pick Payment Method & Entity/Card at top, then Date, To, Category & Amount."
+                    text="Regular Day-to-Day Expense — pick Payment Method at top, then Date, To, Category & Amount."
                 )
             refresh_type_dropdown(select_id=init_cat_id)
             if mode == "fixed":
@@ -3539,54 +3909,36 @@ class ClearBudgetDesktopApp:
         e_amt.grid(row=7, column=1, sticky="ew", pady=5)
 
         def sync_method_fields(_chosen: str | None = None) -> None:
-            mode = pm_to_code.get(pm_var.get().strip(), "credit")
+            meta = pm_entry_meta.get(pm_var.get().strip(), {"mode": "credit", "bankId": "", "cardId": ""})
+            mode = meta["mode"]
             chk_lbl.pack_forget()
             chk_ent.pack_forget()
-            entity_drop.pack_configure(padx=(0, 0))
-            if is_cash_advance_type():
-                acct_lbl.config(text="ENTITY / CARD USED:")
-                vals = entity_all_labels
-                pref = init_entity_lbl
-            elif mode == "credit":
-                acct_lbl.config(text="ENTITY / CARD USED:")
-                vals = credit_card_labels
-                pref = init_credit_card
-            elif mode == "cash":
-                acct_lbl.config(text="ENTITY / CARD USED:")
-                vals = cash_hand_labels
-                pref = init_cash_acct
-            elif mode == "brokerage":
-                acct_lbl.config(text="ENTITY / CARD USED:")
-                vals = brok_labels
-                pref = init_brok_acct
-            elif mode == "ira":
-                acct_lbl.config(text="ENTITY / CARD USED:")
-                vals = ira_labels
-                pref = init_ira_acct
-            elif mode == "check":
-                acct_lbl.config(text="ENTITY / CARD USED:")
-                vals = bank_only_labels
-                pref = init_bank_acct if init_bank_acct in vals else vals[0]
-                entity_drop.pack_configure(padx=(0, 10))
+            pm_drop.pack_configure(padx=(0, 0))
+            ach_panel.grid_forget()
+            ach_other_box.pack_forget()
+            to_lbl.config(text="TO:")
+
+            if mode == "check":
+                pm_drop.pack_configure(padx=(0, 10))
                 chk_lbl.pack(side="left", padx=(0, 6))
                 chk_ent.pack(side="left")
-            elif mode == "debit":
-                acct_lbl.config(text="ENTITY / CARD USED:")
-                vals = debit_bank_labels
-                pref = init_bank_acct if init_bank_acct in vals else vals[0]
-            else:  # ach / wire
-                acct_lbl.config(text="ENTITY / CARD USED:")
-                vals = all_non_cc_labels
-                pref = init_bank_acct if init_bank_acct in vals else vals[0]
-
-            entity_drop.set_values(vals)
-            if entity_sel_var.get() not in vals:
-                entity_sel_var.set(pref if pref in vals else vals[0])
+            elif mode == "ach":
+                ach_panel.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(2, 4))
+                is_other = (ach_to_var.get().strip() == "Other") or (ach_from_var.get().strip() == "Other")
+                if is_other:
+                    ach_other_box.pack(fill="x", pady=(2, 2))
+                    to_lbl.config(text="TO (PERSON):")
 
         sync_method_ref["fn"] = sync_method_fields
         self._expense_pm_var = pm_var
-        self._expense_entity_var = entity_sel_var
-        self._expense_entity_drop = entity_drop
+        self._expense_pm_drop = pm_drop
+        self._expense_ach_from_var = ach_from_var
+        self._expense_ach_to_var = ach_to_var
+        self._expense_ach_mediator_var = ach_mediator_var
+        self._expense_ach_acct_var = ach_acct_num_var
+        self._expense_ach_purpose_var = ach_purpose_var
+        self._expense_sync_method = sync_method_fields
+        sync_method_fields()
 
         tk.Label(form, text="RECEIPT:", bg=SURFACE, fg=FG, font=self._font(0, bold=True)).grid(
             row=8, column=0, sticky="w", pady=5, padx=(0, 12)
@@ -3795,10 +4147,68 @@ class ClearBudgetDesktopApp:
             except ValueError:
                 self._error("Invalid Date", "Please enter DATE in YYYY-MM-DD format.", parent=win)
                 return
+            chosen_pm = pm_var.get().strip()
+            meta = pm_entry_meta.get(chosen_pm, {"mode": "credit", "bankId": "", "cardId": ""})
+            mode = meta["mode"]
+            bank_id = meta.get("bankId", "")
+            card_id = meta.get("cardId", "")
+            chk_num = ""
+            ach_from_val = ""
+            ach_to_val = ""
+            ach_to_bank_id = ""
+            ach_med_val = ""
+            ach_acct_val = ""
+            ach_purp_val = ""
+
             payee = paid_to_var.get().strip()
-            if not payee:
-                self._error("Missing Payee", "Please enter who this expense was paid TO.", parent=win)
-                return
+            if mode == "ach":
+                ach_from_val = ach_from_var.get().strip()
+                ach_to_val = ach_to_var.get().strip()
+                bank_id = ach_bank_id_by_label.get(ach_from_val, "")
+                ach_to_bank_id = ach_bank_id_by_label.get(ach_to_val, "")
+                if ach_to_val == "Other" or ach_from_val == "Other":
+                    ach_med_val = ach_mediator_var.get().strip()
+                    ach_acct_val = ach_acct_num_var.get().strip()
+                    ach_purp_val = ach_purpose_var.get().strip()
+                    if not payee:
+                        self._error(
+                            "Missing Recipient Name",
+                            "Please enter the person's name in TO (PERSON) for this ACH Other transfer.",
+                            parent=win,
+                        )
+                        return
+                    pm_parts = [f"ACH ({ach_from_val} -> {payee}"]
+                    if ach_med_val:
+                        pm_parts.append(f"via {ach_med_val}")
+                    if ach_acct_val:
+                        pm_parts.append(f"Acct #{ach_acct_val}")
+                    pm_label = " · ".join(pm_parts) + ")"
+                    if ach_purp_val:
+                        pm_label += f" — {ach_purp_val}"
+                else:
+                    if not payee:
+                        payee = ach_to_val
+                    pm_label = f"ACH ({ach_from_val} -> {ach_to_val})"
+            else:
+                if not payee:
+                    self._error("Missing Payee", "Please enter who this expense was paid TO.", parent=win)
+                    return
+                if mode == "cash":
+                    pm_label = "Paid Cash in Hand"
+                elif mode == "debit":
+                    pm_label = f"Paid {chosen_pm}"
+                elif mode == "check":
+                    chk_num = check_num_var.get().strip()
+                    pm_label = f"Paid {chosen_pm} (Check #{chk_num})" if chk_num else f"Paid {chosen_pm}"
+                elif mode == "wire":
+                    pm_label = f"Paid {chosen_pm}"
+                elif mode == "brokerage":
+                    pm_label = f"Paid {chosen_pm}"
+                elif mode == "ira":
+                    pm_label = f"Paid {chosen_pm}"
+                else:
+                    pm_label = f"Paid {chosen_pm}"
+
             try:
                 amt = round_money(
                     float(amt_var.get().replace("$", "").replace("€", "").replace("£", "").replace(",", "").strip())
@@ -3808,52 +4218,6 @@ class ClearBudgetDesktopApp:
             except ValueError:
                 self._error("Invalid Amount", "Please enter a valid AMOUNT greater than 0.", parent=win)
                 return
-
-            chosen_pm = pm_var.get().strip()
-            mode = pm_to_code.get(chosen_pm, "credit")
-            chosen_ent = entity_sel_var.get().strip()
-            bank_id = ""
-            card_id = ""
-            chk_num = ""
-            if is_cash_advance_type():
-                if chosen_ent.endswith(" [Credit Card]"):
-                    clbl = chosen_ent[: -len(" [Credit Card]")]
-                    card_id = card_id_by_label.get(clbl, "")
-                    mode = "credit"
-                    pm_label = f"Cash Advance ({clbl})"
-                elif chosen_ent.endswith(" [Account]"):
-                    blbl = chosen_ent[: -len(" [Account]")]
-                    bank_id = bank_id_by_label.get(blbl, "")
-                    if mode == "cash":
-                        mode = "debit"
-                    pm_label = f"Cash Withdrawal ({blbl})"
-                else:
-                    pm_label = "Cash Advance / Withdrawal"
-            elif mode == "cash":
-                bank_id = bank_id_by_label.get(chosen_ent, "")
-                pm_label = "Paid Cash in Hand"
-            elif mode == "debit":
-                bank_id = bank_id_by_label.get(chosen_ent, "")
-                pm_label = "Paid Debit Card"
-            elif mode == "check":
-                bank_id = bank_id_by_label.get(chosen_ent, "")
-                chk_num = check_num_var.get().strip()
-                pm_label = f"Paid Check #{chk_num}" if chk_num else "Paid Bank / Check"
-            elif mode == "ach":
-                bank_id = bank_id_by_label.get(chosen_ent, "")
-                pm_label = "Paid ACH"
-            elif mode == "wire":
-                bank_id = bank_id_by_label.get(chosen_ent, "")
-                pm_label = "Paid Wire"
-            elif mode == "brokerage":
-                bank_id = bank_id_by_label.get(chosen_ent, "")
-                pm_label = "Paid Brokerage Cash"
-            elif mode == "ira":
-                bank_id = bank_id_by_label.get(chosen_ent, "")
-                pm_label = "Paid IRA Cash"
-            else:
-                card_id = card_id_by_label.get(chosen_ent, "")
-                pm_label = "Paid Credit Card"
 
             now = now_ms()
             dev_id = self.data["settings"]["deviceId"]
@@ -3914,6 +4278,12 @@ class ClearBudgetDesktopApp:
                 "paymentMethod": mode,
                 "paymentLabel": pm_label,
                 "checkNumber": chk_num,
+                "achFrom": ach_from_val,
+                "achTo": ach_to_val,
+                "achToBankId": ach_to_bank_id,
+                "achMediator": ach_med_val,
+                "achAccountNumber": ach_acct_val,
+                "achPurpose": ach_purp_val,
                 "receiptId": receipt_id,
                 "updatedAt": now,
                 "deviceId": dev_id,
@@ -6266,6 +6636,9 @@ class ClearBudgetDesktopApp:
             side="left", padx=(0, 5)
         )
         self._btn(foot, "Move to Brokerage", lambda: self.move_entries_to_destination(tree, "card", "brokerage", parent=win), small=True).pack(
+            side="left", padx=(0, 5)
+        )
+        self._btn(foot, "Move to Cash in Hand", lambda: self.move_entries_to_destination(tree, "card", "cash", parent=win), small=True).pack(
             side="left"
         )
         self._btn(foot, "Close", win.destroy, small=True).pack(side="right", padx=(6, 0))
@@ -6465,6 +6838,9 @@ class ClearBudgetDesktopApp:
             side="left", padx=(0, 5)
         )
         self._btn(foot, "Move to Brokerage", lambda: self.move_entries_to_destination(tree, "bank", "brokerage", parent=win), small=True).pack(
+            side="left", padx=(0, 5)
+        )
+        self._btn(foot, "Move to Cash in Hand", lambda: self.move_entries_to_destination(tree, "bank", "cash", parent=win), small=True).pack(
             side="left"
         )
         self._btn(foot, "Close", win.destroy, small=True).pack(side="right", padx=(6, 0))
@@ -7754,6 +8130,19 @@ class ClearBudgetDesktopApp:
             if not target:
                 return
             target_label = format_account_label(target)
+        elif dk == "cash":
+            candidates = [b for b in all_banks if str(b.get("accountType", "")).strip().lower() == "cash in hand"]
+            if len(candidates) > 1:
+                target = self._prompt_pick_account("bank", candidates, parent=parent)
+                if not target:
+                    return
+                target_label = format_account_label(target)
+            elif len(candidates) == 1:
+                target = candidates[0]
+                target_label = format_account_label(target)
+            else:
+                target = None
+                target_label = "Cash in Hand"
         else:  # "bank" -> Checking / Savings / CD
             candidates = [
                 b for b in all_banks if str(b.get("accountType", "")).strip().lower() in ("checking", "savings", "cd", "")
@@ -7772,15 +8161,24 @@ class ClearBudgetDesktopApp:
                 return
             target_label = format_account_label(target)
 
+        target_id = target["id"] if target else ""
+
         def _apply_move(tx: dict[str, Any], ts: int) -> None:
             if dk == "cc":
                 tx["bankId"] = ""
-                tx["creditCardId"] = target["id"]
+                tx["creditCardId"] = target_id
                 if tx.get("type") == "expense":
                     tx["paymentMethod"] = "credit"
+            elif dk == "cash":
+                tx["creditCardId"] = ""
+                tx["bankId"] = target_id
+                if tx.get("type") == "card_payment":
+                    tx["type"] = "income"
+                tx["paymentMethod"] = "cash"
+                tx["paymentLabel"] = "Cash in Hand" if tx.get("type") == "income" else "Paid Cash in Hand"
             else:
                 tx["creditCardId"] = ""
-                tx["bankId"] = target["id"]
+                tx["bankId"] = target_id
                 if tx.get("type") == "card_payment":
                     tx["type"] = "income"
                 if dk == "debit" or tx.get("paymentMethod") == "credit":
@@ -7812,7 +8210,7 @@ class ClearBudgetDesktopApp:
                     continue
                 if not chosen_card and t.get("creditCardId") not in card_ids:
                     continue
-                if dk == "cc" and t.get("creditCardId") == target["id"]:
+                if dk == "cc" and t.get("creditCardId") == target_id:
                     continue
                 _apply_move(t, now)
                 moved += 1
@@ -7831,7 +8229,9 @@ class ClearBudgetDesktopApp:
                     continue
                 if not chosen_bank and t.get("bankId") not in bank_ids:
                     continue
-                if dk != "cc" and t.get("bankId") == target["id"]:
+                if dk == "cash" and str(t.get("paymentMethod", "")).lower() == "cash" and t.get("bankId", "") == target_id:
+                    continue
+                if dk not in ("cc", "cash") and t.get("bankId") == target_id:
                     continue
                 _apply_move(t, now)
                 moved += 1

@@ -793,9 +793,24 @@ def test_desktop_gui_startup_smoke(tmp_path: Path, monkeypatch) -> None:
         app.clear_all_transactions(confirm=False)
         assert len(app.tx_tree.get_children()) == 0
 
-        # Smoke test remaining Main Menu popups
+        # Smoke test remaining Main Menu popups (including unified Payment Method + ACH Other)
         app.open_enter_expense_dialog()
+        pm_vals = list(app._expense_pm_drop._values)
+        assert "Cash in Hand" in pm_vals
+        assert "ACH" in pm_vals
+        assert any(v.startswith("Debit —") for v in pm_vals)
+        assert any(v.startswith("Credit Card —") for v in pm_vals)
+        assert any(v.startswith("Bank / Check —") for v in pm_vals)
+        assert not hasattr(app, "_expense_entity_drop")
+        app._expense_pm_var.set("ACH")
+        app._expense_ach_to_var.set("Other")
+        app._expense_sync_method("ACH")
+        app._expense_ach_mediator_var.set("Venmo")
+        app._expense_ach_acct_var.set("9988")
+        app._expense_ach_purpose_var.set("Shared dinner")
         app.open_enter_expense_dialog(default_mode="fixed", default_cat_id="cat_housing")
+        app.open_cash_in_hand_transactions_window()
+        assert hasattr(app, "_cash_in_hand_tree")
         app.open_recurring_expenses_window()
         app.open_category_dialog()
         app.open_view_budgets_dialog()
