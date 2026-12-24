@@ -793,21 +793,17 @@ def test_desktop_gui_startup_smoke(tmp_path: Path, monkeypatch) -> None:
         app.clear_all_transactions(confirm=False)
         assert len(app.tx_tree.get_children()) == 0
 
-        # Smoke test remaining Main Menu popups (including unified Payment Method + ACH Other)
+        # Smoke test remaining Main Menu popups (unified Payment Method + Log Transfers SWIFT/no-same-acct)
         app.open_enter_expense_dialog()
         pm_vals = list(app._expense_pm_drop._values)
         assert "Cash in Hand" in pm_vals
-        assert "ACH" in pm_vals
+        assert "ACH" not in pm_vals
         assert any(v.startswith("Debit —") for v in pm_vals)
         assert any(v.startswith("Credit Card —") for v in pm_vals)
         assert any(v.startswith("Bank / Check —") for v in pm_vals)
+        assert any(v.startswith("Brokerage Cash - ATM") for v in pm_vals)
+        assert any(v == "IRA" or v.startswith("IRA ") for v in pm_vals)
         assert not hasattr(app, "_expense_entity_drop")
-        app._expense_pm_var.set("ACH")
-        app._expense_ach_to_var.set("Other")
-        app._expense_sync_method("ACH")
-        app._expense_ach_mediator_var.set("Venmo")
-        app._expense_ach_acct_var.set("9988")
-        app._expense_ach_purpose_var.set("Shared dinner")
         app.open_enter_expense_dialog(default_mode="fixed", default_cat_id="cat_housing")
         app.open_cash_in_hand_transactions_window()
         assert hasattr(app, "_cash_in_hand_tree")
@@ -817,6 +813,13 @@ def test_desktop_gui_startup_smoke(tmp_path: Path, monkeypatch) -> None:
         app.open_add_income_dialog()
         app.open_view_income_dialog()
         app.open_log_transfer_dialog()
+        tr_from_vals = list(app._transfer_from_drop._values)
+        tr_to_vals = list(app._transfer_to_drop._values)
+        assert not any("cash in hand" in v.lower() or v.lower().startswith("debit") for v in tr_from_vals)
+        assert app._transfer_from_drop._var.get() not in tr_to_vals
+        assert "Other / External Recipient" in tr_to_vals
+        app._transfer_method_var.set("SWIFT")
+        app._transfer_sync_fields()
         app.open_view_transfers_dialog()
         app.open_devices_window()
         app.open_sync_window()
