@@ -2816,6 +2816,58 @@ class ClearBudgetDesktopApp:
                     }
                 )
 
+            # Include external outgoing transfers (Wire / SWIFT / External ACH) under their source account channel
+            for tr in self.data.get("transfers", []):
+                if tr.get("deletedAt") or str(tr.get("toAccountId") or "").strip():
+                    continue
+                from_id = str(tr.get("fromAccountId") or "")
+                method = str(tr.get("transferMethod") or "Transfer").strip()
+                synth_for_chan = {"bankId": from_id, "paymentMethod": method.lower()}
+                chan = self._classify_tx_channel(synth_for_chan, bank_by_id, card_by_id)
+                acct = format_account_label(bank_by_id[from_id]) if from_id in bank_by_id else chan
+                recip = str(tr.get("recipientName") or tr.get("purpose") or "External Transfer").strip()
+                purp = str(tr.get("purpose") or "").strip()
+                cname = f"{method} Transfer"
+                if tf != "All Types" and chan != tf:
+                    continue
+                if cf != "All Categories" and cname.lower() != cf.lower():
+                    continue
+                if q and q not in f"{recip} {purp} {acct} {cname} {chan} {tr.get('date', '')}".lower():
+                    continue
+                amt = round_money(float(tr.get("amount", 0.0)))
+                by_chan[chan] = round_money(by_chan.get(chan, 0.0) + amt)
+                merch_disp = f"{recip} ({purp})" if purp and purp.lower() != recip.lower() else recip
+                synth_tx = {
+                    "id": tr["id"],
+                    "_transferId": tr["id"],
+                    "date": tr.get("date", ""),
+                    "type": "expense",
+                    "merchant": merch_disp,
+                    "categoryId": "",
+                    "bankId": from_id,
+                    "paymentMethod": method.lower(),
+                    "notes": f"{method} ({acct})",
+                    "amount": amt,
+                    "updatedAt": tr.get("updatedAt", 0),
+                }
+                enriched.append(
+                    {
+                        "tx": synth_tx,
+                        "date": str(tr.get("date", "")),
+                        "merchant": merch_disp.lower(),
+                        "merch_disp": merch_disp,
+                        "channel": chan.lower(),
+                        "chan_disp": chan,
+                        "account": acct.lower(),
+                        "acct_disp": acct,
+                        "category": cname.lower(),
+                        "cat_disp": cname,
+                        "amount": amt,
+                        "receipt": "no",
+                        "rcpt_disp": "—",
+                    }
+                )
+
             scol = sort_state["col"]
             sdesc = bool(sort_state["desc"])
             if scol == "amount":
@@ -2863,6 +2915,10 @@ class ClearBudgetDesktopApp:
             if not sel:
                 self._info("Select an Expense", "Click an expense row first to edit it.", parent=win)
                 return
+            tr = next((t for t in self.data.get("transfers", []) if t["id"] == sel[0] and not t.get("deletedAt")), None)
+            if tr:
+                self.open_log_transfer_dialog(existing=tr, parent=win)
+                return
             tx = next((t for t in self.data["transactions"] if t["id"] == sel[0]), None)
             if tx:
                 self.open_enter_expense_dialog(existing=tx, parent=win)
@@ -2870,6 +2926,16 @@ class ClearBudgetDesktopApp:
         def del_sel() -> None:
             sel = tree.selection()
             if not sel:
+                return
+            tr = next((t for t in self.data.get("transfers", []) if t["id"] == sel[0] and not t.get("deletedAt")), None)
+            if tr:
+                recip = str(tr.get("recipientName") or tr.get("purpose") or "External Transfer")
+                if not self._ask_yesno("Delete Transfer", f"Delete '{recip}' ({format_money(tr['amount'], self._sym())})?", warning=True, parent=win):
+                    return
+                now = now_ms()
+                tr["deletedAt"] = now
+                tr["updatedAt"] = now
+                self.persist(f"Deleted transfer '{recip}'.")
                 return
             tx = next((t for t in self.data["transactions"] if t["id"] == sel[0]), None)
             if not tx:
@@ -3062,41 +3128,6 @@ class ClearBudgetDesktopApp:
                     if q not in hay:
                         continue
                 rows.append((t, kind_lbl, cat_nm, note_txt, amt))
-
-            # Include external outgoing cash/wire/ACH/SWIFT transfers (e.g. brokerage/bank wire to a person)
-            if flt != "Income Only":
-                for tr in self.data.get("transfers", []):
-                    if tr.get("deletedAt") or str(tr.get("toAccountId") or "").strip():
-                        continue
-                    amt = float(tr.get("amount", 0.0))
-                    tot_out += amt
-                    method = str(tr.get("transferMethod") or "Transfer").strip()
-                    from_lbl = bank_map.get(str(tr.get("fromAccountId") or ""), "Bank / Brokerage")
-                    recip = str(tr.get("recipientName") or tr.get("purpose") or "External Transfer").strip()
-                    purp = str(tr.get("purpose") or "").strip()
-                    note_txt = f"{method} ({from_lbl})"
-                    if purp and purp.lower() != recip.lower():
-                        note_txt = f"{note_txt} — {purp}"
-                    cat_nm = f"{method} Transfer"
-                    kind_lbl = "Expense"
-                    if q:
-                        hay = f"{tr.get('date', '')} {recip} {cat_nm} {note_txt} {kind_lbl}".lower()
-                        if q not in hay:
-                            continue
-                    synth = {
-                        "id": tr["id"],
-                        "_transferId": tr["id"],
-                        "date": tr.get("date", ""),
-                        "type": "expense",
-                        "merchant": recip,
-                        "categoryId": "",
-                        "bankId": tr.get("fromAccountId", ""),
-                        "paymentMethod": method.lower(),
-                        "notes": note_txt,
-                        "amount": amt,
-                        "updatedAt": tr.get("updatedAt", 0),
-                    }
-                    rows.append((synth, kind_lbl, cat_nm, note_txt, amt))
 
             scol = sort_state["col"]
             sdesc = bool(sort_state["desc"])
@@ -6819,6 +6850,25 @@ class ClearBudgetDesktopApp:
             if chosen == "All Accounts":
                 bank_ids = set(bank_map.keys())
                 txs = [t for t in self.data["transactions"] if not t.get("deletedAt") and not t.get("creditCardId") and t.get("bankId") in bank_ids]
+                for tr in self.data.get("transfers", []):
+                    if tr.get("deletedAt"):
+                        continue
+                    fid = str(tr.get("fromAccountId") or "")
+                    tid = str(tr.get("toAccountId") or "")
+                    method = str(tr.get("transferMethod") or "Transfer").strip()
+                    recip = str(tr.get("recipientName") or tr.get("purpose") or bank_map.get(tid, "External")).strip()
+                    if fid in bank_ids:
+                        txs.append({
+                            "id": tr["id"],
+                            "date": tr.get("date", ""),
+                            "type": "expense",
+                            "merchant": f"{method}: → {recip}",
+                            "bankId": fid,
+                            "categoryId": "",
+                            "paymentMethod": method.lower(),
+                            "amount": float(tr.get("amount", 0.0)),
+                            "updatedAt": tr.get("updatedAt", 0),
+                        })
                 info_lbl.config(
                     text=(
                         f"All Accounts ({len(banks)})   ·   Checking: {format_money(acct_bal['checkingTotal'], sym)}   ·   "
@@ -6836,6 +6886,39 @@ class ClearBudgetDesktopApp:
                 est = row["estimatedBalance"] if row else float(bank.get("anchorBalance", 0.0))
                 tr_net = round_money((row["transfersIn"] - row["transfersOut"]) if row else 0.0)
                 txs = [t for t in self.data["transactions"] if not t.get("deletedAt") and not t.get("creditCardId") and t.get("bankId") == bank["id"]]
+                for tr in self.data.get("transfers", []):
+                    if tr.get("deletedAt"):
+                        continue
+                    fid = str(tr.get("fromAccountId") or "")
+                    tid = str(tr.get("toAccountId") or "")
+                    method = str(tr.get("transferMethod") or "Transfer").strip()
+                    if fid == bank["id"]:
+                        recip = str(tr.get("recipientName") or tr.get("purpose") or bank_map.get(tid, "External")).strip()
+                        txs.append({
+                            "id": tr["id"],
+                            "date": tr.get("date", ""),
+                            "type": "expense",
+                            "merchant": f"{method}: → {recip}",
+                            "bankId": fid,
+                            "categoryId": "",
+                            "paymentMethod": method.lower(),
+                            "amount": float(tr.get("amount", 0.0)),
+                            "updatedAt": tr.get("updatedAt", 0),
+                        })
+                    elif tid == bank["id"]:
+                        src_lbl = bank_map.get(fid, "External")
+                        txs.append({
+                            "id": tr["id"],
+                            "date": tr.get("date", ""),
+                            "type": "income",
+                            "merchant": f"{method}: ← {src_lbl}",
+                            "bankId": tid,
+                            "categoryId": "",
+                            "incomeKind": f"{method} Transfer",
+                            "paymentMethod": method.lower(),
+                            "amount": float(tr.get("amount", 0.0)),
+                            "updatedAt": tr.get("updatedAt", 0),
+                        })
                 info_lbl.config(
                     text=(
                         f"{format_account_label(bank)}   ·   Est. Balance: {format_money(est, sym)}   ·   "
@@ -6862,6 +6945,12 @@ class ClearBudgetDesktopApp:
             if not sel:
                 return
             now = now_ms()
+            for tr in self.data.get("transfers", []):
+                if tr["id"] == sel[0] and not tr.get("deletedAt"):
+                    tr["deletedAt"] = now
+                    tr["updatedAt"] = now
+                    self.persist("Deleted transfer entry.")
+                    return
             for t in self.data["transactions"]:
                 if t["id"] == sel[0]:
                     t["deletedAt"] = now

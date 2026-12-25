@@ -2193,6 +2193,15 @@ def compute_cash_flow_summary(
             if tx["date"].startswith(mk):
                 expenses += amt
 
+    # External outgoing transfers (Wire / SWIFT / External ACH) also reduce cash and count as monthly outflows
+    for tr in data.get("transfers", []):
+        if tr.get("deletedAt") or str(tr.get("toAccountId") or "").strip():
+            continue
+        amt = float(tr.get("amount", 0.0))
+        all_net -= amt
+        if str(tr.get("date", "")).startswith(mk):
+            expenses += amt
+
     cc_summary = compute_credit_card_summary(data)
     auto_summary = compute_auto_summary(data)
 
