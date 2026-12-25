@@ -4117,6 +4117,36 @@ def compute_budget_pnl_sheet(
     # Sort Fixed Expenses in exact Budget Statement order (custom fixed items alphabetically after)
     fixed_expense_rows.sort(key=lambda r: (_FIXED_ORDER_BY_ID.get(r["id"], 999), str(r["name"]).lower()))
 
+    # Include external outgoing transfers (Wire / SWIFT / External ACH — no internal toAccountId)
+    # under Regular Expenses -> GENERAL so Total Expenses & Net Profit reconcile 100% with All Expenses
+    ext_transfers = [
+        tr
+        for tr in data.get("transfers", [])
+        if not tr.get("deletedAt")
+        and not str(tr.get("toAccountId") or "").strip()
+        and str(tr.get("date", ""))[:7] in month_set
+    ]
+    if ext_transfers:
+        ext_tot = round_money(sum(float(tr.get("amount", 0.0)) for tr in ext_transfers))
+        if ext_tot > 0:
+            pct, st_txt, st_lvl = _budget_status(0.0, ext_tot)
+            regular_expense_rows.append(
+                {
+                    "id": "__ext_transfers__",
+                    "name": "Wire / SWIFT / External Transfers",
+                    "detail": "External Outgoing Transfer",
+                    "budgetGroup": "general",
+                    "budgeted": 0.0,
+                    "actual": ext_tot,
+                    "variance": round_money(-ext_tot),
+                    "txCount": len(ext_transfers),
+                    "percentUsed": pct,
+                    "status": st_txt,
+                    "statusLevel": st_lvl,
+                    "rowKind": "regular_expense",
+                }
+            )
+
     # Include any uncategorized / deleted-category actual spend cleanly so Total Expenses always reconciles 100%
     orphan_spent = round_money(sum(v for k, v in spent_by_cat.items() if k not in seen_cat_ids))
     if orphan_spent > 0:
@@ -4402,7 +4432,34 @@ def get_budget_row_transactions(
 
     active_txs = [t for t in data.get("transactions", []) if not t.get("deletedAt") and _in_period(str(t.get("date", "")))]
     if row_kind in ("fixed_expense", "regular_expense"):
-        if item_id:
+        if item_id == "__ext_transfers__":
+            out = []
+            for tr in data.get("transfers", []):
+                if tr.get("deletedAt") or str(tr.get("toAccountId") or "").strip():
+                    continue
+                if not _in_period(str(tr.get("date", ""))):
+                    continue
+                method = str(tr.get("transferMethod") or "Wire").strip()
+                recip = str(tr.get("recipientName") or tr.get("purpose") or "External Transfer").strip()
+                purp = str(tr.get("purpose") or "").strip()
+                merch = f"{recip} ({purp})" if purp and purp.lower() != recip.lower() else recip
+                out.append(
+                    {
+                        "id": tr["id"],
+                        "_transferId": tr["id"],
+                        "date": str(tr.get("date", "")),
+                        "merchant": merch,
+                        "amount": round_money(float(tr.get("amount", 0.0))),
+                        "type": "expense",
+                        "categoryId": "__ext_transfers__",
+                        "bankId": str(tr.get("fromAccountId") or ""),
+                        "creditCardId": "",
+                        "paymentMethod": method.lower(),
+                        "paymentLabel": f"{method} Transfer",
+                        "updatedAt": tr.get("updatedAt", 0),
+                    }
+                )
+        elif item_id:
             out = [t for t in active_txs if t.get("type") == "expense" and str(t.get("categoryId") or "cat_other") == item_id]
         else:
             seen_ids = {c["id"] for c in data.get("categories", []) if not c.get("deletedAt") and c.get("kind", "expense") == "expense"}

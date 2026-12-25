@@ -2095,6 +2095,11 @@ class ClearBudgetDesktopApp:
             rk = str(meta.get("rowKind") or "regular_expense")
             item_id = str(meta.get("id") or "")
             item_name = str(meta.get("name") or "Item")
+            if item_id == "__ext_transfers__":
+                self.open_budget_category_entries_window(
+                    meta, period_mode=state["mode"], month_key=state["month_key"], parent=win
+                )
+                return
             is_inc = rk not in ("fixed_expense", "regular_expense")
             mk = state["month_key"]
             pmode = state["mode"]
@@ -2528,16 +2533,21 @@ class ClearBudgetDesktopApp:
             if not sel:
                 self._info("Select an Entry", "Click a transaction row first to edit it.", parent=win)
                 return
-            tx = next((t for t in self.data["transactions"] if t["id"] == sel[0]), None)
-            if not tx:
+            tx = next((t for t in self.data["transactions"] if t["id"] == sel[0] and not t.get("deletedAt")), None)
+            if tx:
+                if tx.get("type") == "income":
+                    self.open_add_income_dialog(existing=tx, parent=win)
+                else:
+                    self.open_enter_expense_dialog(existing=tx, parent=win)
                 return
-            if tx.get("type") == "income":
-                self.open_add_income_dialog(existing=tx, parent=win)
-            else:
-                self.open_enter_expense_dialog(existing=tx, parent=win)
+            tr = next((t for t in self.data.get("transfers", []) if t["id"] == sel[0] and not t.get("deletedAt")), None)
+            if tr:
+                self.open_log_transfer_dialog(existing=tr, parent=win)
 
         def add_entry() -> None:
-            if is_income:
+            if item_id == "__ext_transfers__":
+                self.open_log_transfer_dialog(parent=win)
+            elif is_income:
                 self.open_add_income_dialog(parent=win)
             else:
                 self.open_enter_expense_dialog(
@@ -2550,15 +2560,24 @@ class ClearBudgetDesktopApp:
             sel = tree.selection()
             if not sel:
                 return
-            tx = next((t for t in self.data["transactions"] if t["id"] == sel[0]), None)
-            if not tx:
+            tx = next((t for t in self.data["transactions"] if t["id"] == sel[0] and not t.get("deletedAt")), None)
+            if tx:
+                if not self._ask_yesno("Delete Entry", f"Delete '{tx['merchant']}' ({format_money(tx['amount'], self._sym())})?", warning=True, parent=win):
+                    return
+                now = now_ms()
+                tx["deletedAt"] = now
+                tx["updatedAt"] = now
+                self.persist(f"Deleted entry '{tx['merchant']}'.")
                 return
-            if not self._ask_yesno("Delete Entry", f"Delete '{tx['merchant']}' ({format_money(tx['amount'], self._sym())})?", warning=True, parent=win):
-                return
-            now = now_ms()
-            tx["deletedAt"] = now
-            tx["updatedAt"] = now
-            self.persist(f"Deleted entry '{tx['merchant']}'.")
+            tr = next((t for t in self.data.get("transfers", []) if t["id"] == sel[0] and not t.get("deletedAt")), None)
+            if tr:
+                lbl = str(tr.get("recipientName") or tr.get("purpose") or "External Transfer")
+                if not self._ask_yesno("Delete Transfer", f"Delete '{lbl}' ({format_money(tr['amount'], self._sym())})?", warning=True, parent=win):
+                    return
+                now = now_ms()
+                tr["deletedAt"] = now
+                tr["updatedAt"] = now
+                self.persist(f"Deleted transfer '{lbl}'.")
 
         tree.bind("<Double-1>", edit_entry)
 
@@ -2588,11 +2607,25 @@ class ClearBudgetDesktopApp:
         bank_by_id: dict[str, dict[str, Any]],
         card_by_id: dict[str, dict[str, Any]],
     ) -> str:
-        """Returns clean channel type: 'Cash in Hand', 'Credit Card', 'Debit', 'Bank', 'Brokerage', or 'IRA'."""
-        if tx.get("creditCardId"):
-            return "Credit Card"
-        bid = str(tx.get("bankId") or "")
+        """
+        Returns clean channel type: 'Cash in Hand', 'Credit Card', 'Debit', 'Bank', 'Brokerage', or 'IRA'.
+        Respects explicit paymentMethod first so Debit Card purchases funded by a Brokerage Cash account
+        always classify consistently as 'Debit' (while Wire / SWIFT / Brokerage purchases classify as 'Brokerage').
+        """
         pm = str(tx.get("paymentMethod") or "").strip().lower()
+        if tx.get("creditCardId") or pm == "credit":
+            return "Credit Card"
+        if pm == "cash":
+            return "Cash in Hand"
+        if pm == "debit":
+            return "Debit"
+        if pm == "check":
+            return "Bank"
+        if pm == "ira":
+            return "IRA"
+        if pm == "brokerage":
+            return "Brokerage"
+        bid = str(tx.get("bankId") or "")
         if bid and bid in bank_by_id:
             at = str(bank_by_id[bid].get("accountType") or "Checking").strip()
             if at == "Cash in Hand":
@@ -2603,17 +2636,7 @@ class ClearBudgetDesktopApp:
                 return "Brokerage"
             if at in ("IRA", "401K"):
                 return "IRA"
-            return "Debit" if pm == "debit" else "Bank"
-        if pm == "cash":
-            return "Cash in Hand"
-        if pm == "brokerage":
-            return "Brokerage"
-        if pm == "ira":
-            return "IRA"
-        if pm == "debit":
-            return "Debit"
-        if pm == "credit":
-            return "Credit Card"
+            return "Bank"
         return "Bank"
 
     def open_all_expenses_window(self) -> None:
@@ -3558,19 +3581,22 @@ class ClearBudgetDesktopApp:
                     return lbl
             return pm_choices[0]
 
-        init_code = str(src_obj.get("paymentMethod", "credit")).lower() if src_obj else "credit"
-        init_bid = str(src_obj.get("bankId", "") or "") if src_obj else ""
-        init_cid = str(src_obj.get("creditCardId", "") or "") if src_obj else ""
-        if init_bid and init_bid in bank_obj_by_id:
-            b_atype = str(bank_obj_by_id[init_bid].get("accountType", "")).strip()
-            if init_code not in ("brokerage", "ira", "cash", "check", "wire", "debit"):
-                if b_atype in ("Brokerage", "Brokerage Cash"):
-                    init_code = "brokerage"
-                elif b_atype == "IRA":
-                    init_code = "ira"
-                elif b_atype == "Cash in Hand":
-                    init_code = "cash"
-        init_pm_label = _find_pm_choice(init_code, bank_id=init_bid, card_id=init_cid)
+        if src_obj is None:
+            init_pm_label = ""
+        else:
+            init_code = str(src_obj.get("paymentMethod", "credit")).lower()
+            init_bid = str(src_obj.get("bankId", "") or "")
+            init_cid = str(src_obj.get("creditCardId", "") or "")
+            if init_bid and init_bid in bank_obj_by_id:
+                b_atype = str(bank_obj_by_id[init_bid].get("accountType", "")).strip()
+                if init_code not in ("brokerage", "ira", "cash", "check", "wire", "debit"):
+                    if b_atype in ("Brokerage", "Brokerage Cash"):
+                        init_code = "brokerage"
+                    elif b_atype == "IRA":
+                        init_code = "ira"
+                    elif b_atype == "Cash in Hand":
+                        init_code = "cash"
+            init_pm_label = _find_pm_choice(init_code, bank_id=init_bid, card_id=init_cid)
 
         init_date_val = (
             str(existing_recurring.get("startDate", today_iso()))
@@ -3768,7 +3794,7 @@ class ClearBudgetDesktopApp:
             elif cat_var.get() in labels:
                 target_lbl = cat_var.get()
             else:
-                target_lbl = labels[0]
+                target_lbl = ""
             cat_var.set(target_lbl)
 
         def add_type_item() -> None:
@@ -4145,7 +4171,14 @@ class ClearBudgetDesktopApp:
                 self._error("Invalid Date", "Please enter DATE in YYYY-MM-DD format.", parent=win)
                 return
             chosen_pm = pm_var.get().strip()
-            meta = pm_entry_meta.get(chosen_pm, {"mode": "credit", "bankId": "", "cardId": ""})
+            if not chosen_pm or chosen_pm not in pm_entry_meta:
+                self._error(
+                    "Missing Payment Method",
+                    "Please choose a PAYMENT METHOD before saving this expense.",
+                    parent=win,
+                )
+                return
+            meta = pm_entry_meta[chosen_pm]
             mode = meta["mode"]
             bank_id = meta.get("bankId", "")
             card_id = meta.get("cardId", "")
@@ -4154,6 +4187,21 @@ class ClearBudgetDesktopApp:
             payee = paid_to_var.get().strip()
             if not payee:
                 self._error("Missing Payee", "Please enter who this expense was paid TO.", parent=win)
+                return
+            chosen_cat_lbl = cat_var.get().strip()
+            if not chosen_cat_lbl or chosen_cat_lbl not in cat_id_by_label:
+                if exp_mode_var.get() == "fixed":
+                    self._error(
+                        "Select a Fixed Cost Category",
+                        "Please choose a FIXED TYPE before saving (or click '+ Add' to create one).",
+                        parent=win,
+                    )
+                else:
+                    self._error(
+                        "Missing Expense Type",
+                        "Please choose a TYPE (category) before saving this expense.",
+                        parent=win,
+                    )
                 return
             if mode == "cash":
                 pm_label = "Paid Cash in Hand"
@@ -4183,15 +4231,7 @@ class ClearBudgetDesktopApp:
 
             now = now_ms()
             dev_id = self.data["settings"]["deviceId"]
-            chosen_cat_lbl = cat_var.get().strip()
-            if exp_mode_var.get() == "fixed" and chosen_cat_lbl not in cat_id_by_label:
-                self._error(
-                    "Select a Fixed Cost Category",
-                    "No Fixed Cost category is selected. Click '+ Add' next to FIXED TYPE to create one first.",
-                    parent=win,
-                )
-                return
-            cat_id = cat_id_by_label.get(chosen_cat_lbl, "cat_other")
+            cat_id = cat_id_by_label[chosen_cat_lbl]
 
             receipt_id = receipt_holder["existingReceiptId"]
             if receipt_holder["dataUrl"]:

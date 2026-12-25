@@ -796,6 +796,9 @@ def test_desktop_gui_startup_smoke(tmp_path: Path, monkeypatch) -> None:
         # Smoke test remaining Main Menu popups (unified Payment Method + Log Transfers SWIFT/no-same-acct)
         app.open_enter_expense_dialog()
         pm_vals = list(app._expense_pm_drop._values)
+        # New expense starts with blank PAYMENT METHOD and blank TYPE so user must choose both
+        assert app._expense_pm_var.get() == ""
+        assert app._expense_type_drop._var.get() == ""
         assert "Cash in Hand" in pm_vals
         assert "ACH" not in pm_vals
         assert any(v.startswith("Debit —") for v in pm_vals)
@@ -804,6 +807,12 @@ def test_desktop_gui_startup_smoke(tmp_path: Path, monkeypatch) -> None:
         assert any(v.startswith("Brokerage Cash - ATM") for v in pm_vals)
         assert any(v == "IRA" or v.startswith("IRA ") for v in pm_vals)
         assert not hasattr(app, "_expense_entity_drop")
+        # Verify Debit purchases funded by a Brokerage Cash account ALWAYS classify as 'Debit'
+        # while Wire transfers from that same Brokerage Cash account classify as 'Brokerage'
+        brok_bank_map = {"bk_brok_test": {"id": "bk_brok_test", "name": "Broker", "accountType": "Brokerage Cash", "last4": "1234"}}
+        assert app._classify_tx_channel({"bankId": "bk_brok_test", "paymentMethod": "debit"}, brok_bank_map, {}) == "Debit"
+        assert app._classify_tx_channel({"bankId": "bk_brok_test", "paymentMethod": "wire"}, brok_bank_map, {}) == "Brokerage"
+        assert app._classify_tx_channel({"bankId": "bk_brok_test", "paymentMethod": "cash"}, brok_bank_map, {}) == "Cash in Hand"
         app.open_enter_expense_dialog(default_mode="fixed", default_cat_id="cat_housing")
         app.open_cash_in_hand_transactions_window()
         assert hasattr(app, "_cash_in_hand_tree")
@@ -1678,6 +1687,19 @@ def test_four_cash_categories_individual_brokerage_ira_stock_trades_and_budget_d
 
     ira_sale_items = get_budget_row_transactions(data, "tx_income", item_name="Stock Sales (IRA)", period_mode="monthly", month_key="2026-12")
     assert [t["id"] for t in ira_sale_items] == ["tx_ira_sell"]
+
+    # Verify external outgoing Wire / SWIFT transfers appear in Budget Sheet under Regular Expenses -> GENERAL
+    data.setdefault("transfers", []).extend(
+        [
+            {"id": "tr_ext_wire", "date": "2026-12-25", "fromAccountId": "bk_brok1", "toAccountId": "", "transferMethod": "Wire", "recipientName": "External Friend", "purpose": "Financial Help", "amount": 1000.0, "updatedAt": 20, "deviceId": dev_id},
+            {"id": "tr_internal", "date": "2026-12-25", "fromAccountId": "bk_chk1", "toAccountId": "bk_brok1", "transferMethod": "Internal Transfer", "amount": 500.0, "updatedAt": 21, "deviceId": dev_id},
+        ]
+    )
+    pnl_ext = compute_budget_pnl_sheet(data, period_mode="monthly", month_key="2026-12")
+    ext_map = {r["id"]: r["actual"] for r in pnl_ext["regularExpenseRows"]}
+    assert ext_map["__ext_transfers__"] == 1000.0
+    ext_drill = get_budget_row_transactions(data, "regular_expense", item_id="__ext_transfers__", period_mode="monthly", month_key="2026-12")
+    assert len(ext_drill) == 1 and ext_drill[0]["amount"] == 1000.0
 
     # Verify V8/V9 migration upgrades legacy cat_stock_purchases cleanly WITHOUT creating duplicates
     old_vault = create_empty_data("Legacy")
