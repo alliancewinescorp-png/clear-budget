@@ -3012,6 +3012,11 @@ class ClearBudgetDesktopApp:
         def refresh_cash_txs() -> None:
             sym = self._sym()
             cat_map = {c["id"]: c["name"] for c in self.data.get("categories", []) if not c.get("deletedAt")}
+            bank_map = {
+                b["id"]: format_account_label(b)
+                for b in self.data.get("banks", [])
+                if not b.get("deletedAt")
+            }
             cash_bank_ids = {
                 b["id"]
                 for b in self.data.get("banks", [])
@@ -3058,6 +3063,41 @@ class ClearBudgetDesktopApp:
                         continue
                 rows.append((t, kind_lbl, cat_nm, note_txt, amt))
 
+            # Include external outgoing cash/wire/ACH/SWIFT transfers (e.g. brokerage/bank wire to a person)
+            if flt != "Income Only":
+                for tr in self.data.get("transfers", []):
+                    if tr.get("deletedAt") or str(tr.get("toAccountId") or "").strip():
+                        continue
+                    amt = float(tr.get("amount", 0.0))
+                    tot_out += amt
+                    method = str(tr.get("transferMethod") or "Transfer").strip()
+                    from_lbl = bank_map.get(str(tr.get("fromAccountId") or ""), "Bank / Brokerage")
+                    recip = str(tr.get("recipientName") or tr.get("purpose") or "External Transfer").strip()
+                    purp = str(tr.get("purpose") or "").strip()
+                    note_txt = f"{method} ({from_lbl})"
+                    if purp and purp.lower() != recip.lower():
+                        note_txt = f"{note_txt} — {purp}"
+                    cat_nm = f"{method} Transfer"
+                    kind_lbl = "Expense"
+                    if q:
+                        hay = f"{tr.get('date', '')} {recip} {cat_nm} {note_txt} {kind_lbl}".lower()
+                        if q not in hay:
+                            continue
+                    synth = {
+                        "id": tr["id"],
+                        "_transferId": tr["id"],
+                        "date": tr.get("date", ""),
+                        "type": "expense",
+                        "merchant": recip,
+                        "categoryId": "",
+                        "bankId": tr.get("fromAccountId", ""),
+                        "paymentMethod": method.lower(),
+                        "notes": note_txt,
+                        "amount": amt,
+                        "updatedAt": tr.get("updatedAt", 0),
+                    }
+                    rows.append((synth, kind_lbl, cat_nm, note_txt, amt))
+
             scol = sort_state["col"]
             sdesc = bool(sort_state["desc"])
             if scol == "date":
@@ -3100,7 +3140,11 @@ class ClearBudgetDesktopApp:
         def edit_sel(_e: Any = None) -> None:
             sel = tree.selection()
             if not sel:
-                self._info("Select a Transaction", "Click a Cash in Hand transaction first to edit it.", parent=win)
+                self._info("Select a Transaction", "Click a Cash transaction first to edit it.", parent=win)
+                return
+            tr = next((t for t in self.data.get("transfers", []) if t["id"] == sel[0] and not t.get("deletedAt")), None)
+            if tr:
+                self.open_log_transfer_dialog(existing=tr, parent=win)
                 return
             tx = next((t for t in self.data.get("transactions", []) if t["id"] == sel[0] and not t.get("deletedAt")), None)
             if not tx:
@@ -3113,7 +3157,22 @@ class ClearBudgetDesktopApp:
         def del_sel() -> None:
             sel = tree.selection()
             if not sel:
-                self._info("Select a Transaction", "Click a Cash in Hand transaction first to delete it.", parent=win)
+                self._info("Select a Transaction", "Click a Cash transaction first to delete it.", parent=win)
+                return
+            tr = next((t for t in self.data.get("transfers", []) if t["id"] == sel[0] and not t.get("deletedAt")), None)
+            if tr:
+                recip = str(tr.get("recipientName") or tr.get("purpose") or "External Transfer")
+                if not self._ask_yesno(
+                    "Delete Transfer",
+                    f"Delete '{recip}' ({format_money(tr['amount'], self._sym())})?",
+                    warning=True,
+                    parent=win,
+                ):
+                    return
+                now = now_ms()
+                tr["deletedAt"] = now
+                tr["updatedAt"] = now
+                self.persist(f"Deleted transfer '{recip}'.")
                 return
             tx = next((t for t in self.data.get("transactions", []) if t["id"] == sel[0] and not t.get("deletedAt")), None)
             if not tx:
