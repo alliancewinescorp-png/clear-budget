@@ -105,6 +105,100 @@ def round_money(value: float) -> float:
     return round(float(value) + 1e-12, 2)
 
 
+DEFAULT_EUR_TO_USD: float = 1.08
+
+
+def currency_code_from_symbol(symbol: str) -> str:
+    s = (symbol or "$").strip().upper()
+    if "€" in s or "EUR" in s:
+        return "EUR"
+    if "£" in s or "GBP" in s:
+        return "GBP"
+    return "USD"
+
+
+def symbol_from_currency_code(code: str) -> str:
+    c = (code or "USD").strip().upper()
+    if c == "EUR":
+        return "€"
+    if c == "GBP":
+        return "£"
+    return "$"
+
+
+def get_eur_to_usd_rate(data: dict[str, Any]) -> float:
+    try:
+        r = float(data.get("settings", {}).get("fxEurToUsd", DEFAULT_EUR_TO_USD) or DEFAULT_EUR_TO_USD)
+        return r if r > 0.01 else DEFAULT_EUR_TO_USD
+    except (TypeError, ValueError):
+        return DEFAULT_EUR_TO_USD
+
+
+def get_account_currency(acct: dict[str, Any] | None, data: dict[str, Any]) -> str:
+    """Returns 'USD' or 'EUR' for an account. Cash in Hand defaults to vault currency; Bank/Brokerage/IRA default to USD."""
+    if acct:
+        explicit = str(acct.get("currency") or "").strip().upper()
+        if explicit in ("USD", "EUR"):
+            return explicit
+        atype = str(acct.get("accountType") or "Checking").strip()
+        if atype == "Cash in Hand":
+            return currency_code_from_symbol(str(data.get("settings", {}).get("currencySymbol", "$")))
+    return "USD"
+
+
+def get_tx_currency(tx: dict[str, Any], data: dict[str, Any]) -> str:
+    """
+    Returns 'USD' or 'EUR' for a transaction.
+    If not explicitly tagged: ONLY Cash in Hand and regular Debit purchases default to
+    the vault's currency (e.g. EUR); all Income, Credit Cards, Bank/Check, Wire, Brokerage,
+    IRA, Fixed Costs (Mortgage/Rent), and Health Insurance/Medicare default to USD.
+    """
+    explicit = str(tx.get("currency") or "").strip().upper()
+    if explicit in ("USD", "EUR"):
+        return explicit
+    if str(tx.get("type") or "expense").lower() == "income":
+        return "USD"
+    if tx.get("creditCardId"):
+        return "USD"
+    pm = str(tx.get("paymentMethod") or "").strip().lower()
+    if pm not in ("cash", "debit"):
+        return "USD"
+    cid = str(tx.get("categoryId") or "")
+    if cid:
+        cat = next((c for c in data.get("categories", []) if c["id"] == cid), None)
+        if cat:
+            cname = str(cat.get("name") or "").strip().lower()
+            if cat.get("isFixedCost") or any(k in cname for k in ("health insurance", "medicare", "medicaid", "mortgage", "rent")):
+                return "USD"
+    return currency_code_from_symbol(str(data.get("settings", {}).get("currencySymbol", "$")))
+
+
+def convert_currency(amount: float, from_cur: str, to_cur: str, eur_to_usd: float = DEFAULT_EUR_TO_USD) -> float:
+    fc = (from_cur or "USD").strip().upper()
+    tc = (to_cur or "USD").strip().upper()
+    val = float(amount or 0.0)
+    if fc == tc:
+        return round_money(val)
+    rate = eur_to_usd if eur_to_usd > 0.01 else DEFAULT_EUR_TO_USD
+    if fc == "EUR" and tc == "USD":
+        return round_money(val * rate)
+    if fc == "USD" and tc == "EUR":
+        return round_money(val / rate)
+    return round_money(val)
+
+
+def format_dual_eur_usd(amount: float, native_cur: str, eur_to_usd: float = DEFAULT_EUR_TO_USD) -> str:
+    """Formats an amount showing BOTH Dollars ($) and Euros (€), with the native currency first."""
+    nc = (native_cur or "USD").strip().upper()
+    if nc == "EUR":
+        eur_s = format_money(amount, "€")
+        usd_s = format_money(convert_currency(amount, "EUR", "USD", eur_to_usd), "$")
+        return f"{eur_s} ({usd_s})"
+    usd_s = format_money(amount, "$")
+    eur_s = format_money(convert_currency(amount, "USD", "EUR", eur_to_usd), "€")
+    return f"{usd_s} ({eur_s})"
+
+
 def format_money(amount: float, symbol: str = "$") -> str:
     val = round_money(amount)
     abs_str = f"{abs(val):,.2f}"
@@ -1889,6 +1983,7 @@ def get_upcoming_expenses(
                             "name": str(cat.get("name", "Fixed Expense")),
                             "kind": f"Fixed ({freq_lbl})",
                             "amount": amt,
+                            "currency": str(cat.get("currency") or "USD").strip().upper(),
                         }
                     )
                     cursor = advance_by_cadence(cursor, freq)
@@ -1916,6 +2011,7 @@ def get_upcoming_expenses(
                     "name": str(cat.get("name", "Fixed Expense")),
                     "kind": f"Fixed ({freq_lbl})",
                     "amount": amt,
+                    "currency": str(cat.get("currency") or "USD").strip().upper(),
                 }
             )
             cursor = advance_by_cadence(cursor, freq)
@@ -1931,6 +2027,7 @@ def get_upcoming_expenses(
                 "name": str(sub.get("name", "Scheduled Bill")),
                 "kind": "Bill" if sub.get("kind") == "bill" else "Subscription",
                 "amount": round_money(float(sub.get("amount", 0.0))),
+                "currency": str(sub.get("currency") or "USD").strip().upper(),
             }
         )
 
@@ -1964,6 +2061,7 @@ def get_upcoming_expenses(
                         "name": str(rec.get("merchant", "Recurring Expense")),
                         "kind": "Auto-Monthly (Regular)",
                         "amount": amt,
+                        "currency": str(rec.get("currency") or "USD").strip().upper(),
                     }
                 )
             m += 1
@@ -2438,12 +2536,27 @@ def compute_account_balances(data: dict[str, Any]) -> dict[str, Any]:
     sole_brok_id = brok_accts[0]["id"] if len(brok_accts) == 1 else ""
     sole_ira_id = ira_accts[0]["id"] if len(ira_accts) == 1 else ""
 
+    # If a Debit card account shares the same last 4 digits as a Brokerage Cash account,
+    # roll all of its transactions & transfers directly into that Brokerage Cash account
+    # so Brokerage Cash always reflects Debit card spending with zero split-balance discrepancy.
+    brok_by_last4: dict[str, str] = {}
+    for ba in brok_accts:
+        l4 = re.sub(r"\D", "", str(ba.get("last4") or ""))[-4:]
+        if l4 and l4 not in brok_by_last4:
+            brok_by_last4[l4] = ba["id"]
+    debit_to_brok_id: dict[str, str] = {}
+    for a in accounts:
+        if str(a.get("accountType") or "").strip() == "Debit":
+            l4 = re.sub(r"\D", "", str(a.get("last4") or ""))[-4:]
+            if l4 and l4 in brok_by_last4:
+                debit_to_brok_id[a["id"]] = brok_by_last4[l4]
+
     def _effective_bank_id(tx: dict[str, Any]) -> str:
         if tx.get("creditCardId"):
             return ""
         bid = str(tx.get("bankId") or "")
         if bid:
-            return bid
+            return debit_to_brok_id.get(bid, bid)
         cid = str(tx.get("categoryId") or "")
         ik = str(tx.get("incomeKind") or "").strip().lower()
         pm = str(tx.get("paymentMethod") or "").strip().lower()
@@ -2457,10 +2570,18 @@ def compute_account_balances(data: dict[str, Any]) -> dict[str, Any]:
 
     rows: list[dict[str, Any]] = []
     totals_by_type: dict[str, float] = {k: 0.0 for k in ACCOUNT_TYPES}
+    totals_usd_by_type: dict[str, float] = {k: 0.0 for k in ACCOUNT_TYPES}
+    totals_eur_by_type: dict[str, float] = {k: 0.0 for k in ACCOUNT_TYPES}
+    eur_to_usd = get_eur_to_usd_rate(data)
+    vault_cur = currency_code_from_symbol(str(data.get("settings", {}).get("currencySymbol", "$")))
 
     for acct in accounts:
         aid = acct["id"]
+        if aid in debit_to_brok_id:
+            # Rolled into parent Brokerage Cash account above — avoid double counting
+            continue
         atype = str(acct.get("accountType") or "Checking")
+        acct_cur = get_account_currency(acct, data)
         anchor = round_money(float(acct.get("anchorBalance", 0.0)))
         anchor_date = str(acct.get("anchorDate") or "").strip()
 
@@ -2471,7 +2592,9 @@ def compute_account_balances(data: dict[str, Any]) -> dict[str, Any]:
                 continue
             if anchor_date and str(tx.get("date", "")) < anchor_date:
                 continue
-            amt = float(tx.get("amount", 0.0))
+            tx_cur = get_tx_currency(tx, data)
+            tx_rate = float(tx.get("fxEurToUsd") or eur_to_usd)
+            amt = convert_currency(float(tx.get("amount", 0.0)), tx_cur, acct_cur, tx_rate)
             if tx.get("type") == "income":
                 deposits += amt
             else:
@@ -2482,18 +2605,27 @@ def compute_account_balances(data: dict[str, Any]) -> dict[str, Any]:
         for tr in active_trs:
             if anchor_date and str(tr.get("date", "")) < anchor_date:
                 continue
-            amt = float(tr.get("amount", 0.0))
-            if tr.get("toAccountId") == aid:
+            tr_cur = str(tr.get("currency") or "").strip().upper() or acct_cur
+            tr_rate = float(tr.get("fxEurToUsd") or eur_to_usd)
+            amt = convert_currency(float(tr.get("amount", 0.0)), tr_cur, acct_cur, tr_rate)
+            eff_to = debit_to_brok_id.get(str(tr.get("toAccountId") or ""), str(tr.get("toAccountId") or ""))
+            eff_from = debit_to_brok_id.get(str(tr.get("fromAccountId") or ""), str(tr.get("fromAccountId") or ""))
+            if eff_to == aid:
                 tr_in += amt
-            if tr.get("fromAccountId") == aid:
+            if eff_from == aid:
                 tr_out += amt
 
         est = round_money(anchor + deposits + tr_in - withdrawals - tr_out)
+        est_usd = convert_currency(est, acct_cur, "USD", eur_to_usd)
+        est_eur = convert_currency(est, acct_cur, "EUR", eur_to_usd)
         totals_by_type[atype] = round_money(totals_by_type.get(atype, 0.0) + est)
+        totals_usd_by_type[atype] = round_money(totals_usd_by_type.get(atype, 0.0) + est_usd)
+        totals_eur_by_type[atype] = round_money(totals_eur_by_type.get(atype, 0.0) + est_eur)
         rows.append(
             {
                 "account": acct,
                 "accountType": atype,
+                "currency": acct_cur,
                 "label": format_account_label(acct),
                 "anchorBalance": anchor,
                 "deposits": round_money(deposits),
@@ -2501,6 +2633,8 @@ def compute_account_balances(data: dict[str, Any]) -> dict[str, Any]:
                 "transfersIn": round_money(tr_in),
                 "transfersOut": round_money(tr_out),
                 "estimatedBalance": est,
+                "estimatedUsd": est_usd,
+                "estimatedEur": est_eur,
             }
         )
 
@@ -2509,7 +2643,9 @@ def compute_account_balances(data: dict[str, Any]) -> dict[str, Any]:
     if not default_cash_hand_id:
         for tx in active_txs:
             if not tx.get("creditCardId") and not tx.get("bankId") and str(tx.get("paymentMethod") or "").lower() == "cash":
-                amt = float(tx.get("amount", 0.0))
+                tx_cur = get_tx_currency(tx, data)
+                tx_rate = float(tx.get("fxEurToUsd") or eur_to_usd)
+                amt = convert_currency(float(tx.get("amount", 0.0)), tx_cur, vault_cur, tx_rate)
                 if tx.get("type") == "income":
                     unattached_cash += amt
                 else:
@@ -2517,18 +2653,27 @@ def compute_account_balances(data: dict[str, Any]) -> dict[str, Any]:
         unattached_cash = round_money(unattached_cash)
 
     cash_hand_tot = round_money(totals_by_type.get("Cash in Hand", 0.0) + unattached_cash)
+    cash_hand_usd = round_money(totals_usd_by_type.get("Cash in Hand", 0.0) + convert_currency(unattached_cash, vault_cur, "USD", eur_to_usd))
+    cash_hand_eur = round_money(totals_eur_by_type.get("Cash in Hand", 0.0) + convert_currency(unattached_cash, vault_cur, "EUR", eur_to_usd))
     chk_tot = round_money(totals_by_type.get("Checking", 0.0))
     sav_tot = round_money(totals_by_type.get("Savings", 0.0))
     debit_tot = round_money(totals_by_type.get("Debit", 0.0))
     brok_tot = round_money(totals_by_type.get("Brokerage", 0.0) + totals_by_type.get("Brokerage Cash", 0.0))
+    brok_usd = round_money(totals_usd_by_type.get("Brokerage", 0.0) + totals_usd_by_type.get("Brokerage Cash", 0.0))
+    brok_eur = round_money(totals_eur_by_type.get("Brokerage", 0.0) + totals_eur_by_type.get("Brokerage Cash", 0.0))
     brok_stocks_acct_tot = round_money(totals_by_type.get("Brokerage Stocks (Approx.)", 0.0))
     ira_tot = round_money(totals_by_type.get("IRA", 0.0))
     bank_cash_tot = round_money(chk_tot + sav_tot + debit_tot)
     return {
+        "eurToUsd": eur_to_usd,
         "rows": rows,
         "cashInHandTotal": cash_hand_tot,
+        "cashInHandUsd": cash_hand_usd,
+        "cashInHandEur": cash_hand_eur,
         "cashInBankTotal": bank_cash_tot,
         "cashInBrokerageTotal": brok_tot,
+        "cashInBrokerageUsd": brok_usd,
+        "cashInBrokerageEur": brok_eur,
         "brokerageStocksAccountTotal": brok_stocks_acct_tot,
         "cashInIraTotal": ira_tot,
         "cashInHandRows": [r for r in rows if r["accountType"] == "Cash in Hand"],
@@ -2537,12 +2682,20 @@ def compute_account_balances(data: dict[str, Any]) -> dict[str, Any]:
         "brokerageStocksRows": [r for r in rows if r["accountType"] == "Brokerage Stocks (Approx.)"],
         "iraCashRows": [r for r in rows if r["accountType"] == "IRA"],
         "checkingTotal": chk_tot,
+        "checkingUsd": round_money(totals_usd_by_type.get("Checking", 0.0)),
+        "checkingEur": round_money(totals_eur_by_type.get("Checking", 0.0)),
         "savingsTotal": sav_tot,
+        "savingsUsd": round_money(totals_usd_by_type.get("Savings", 0.0)),
+        "savingsEur": round_money(totals_eur_by_type.get("Savings", 0.0)),
         "debitTotal": debit_tot,
         "cdTotal": round_money(totals_by_type.get("CD", 0.0)),
+        "cdUsd": round_money(totals_usd_by_type.get("CD", 0.0)),
+        "cdEur": round_money(totals_eur_by_type.get("CD", 0.0)),
         "brokerageTotal": brok_tot,
         "debitAndBrokerageTotal": round_money(debit_tot + brok_tot),
         "iraTotal": ira_tot,
+        "iraUsd": round_money(totals_usd_by_type.get("IRA", 0.0)),
+        "iraEur": round_money(totals_eur_by_type.get("IRA", 0.0)),
         "k401Total": round_money(totals_by_type.get("401K", 0.0)),
         "totalsByType": totals_by_type,
     }
@@ -3702,6 +3855,7 @@ def get_upcoming_fixed_incomes(
                             "name": str(fi.get("name", "Fixed Income")),
                             "kind": f"Fixed Income ({freq_lbl})",
                             "amount": amt,
+                            "currency": str(fi.get("currency") or "USD").strip().upper(),
                             "isIncome": True,
                         }
                     )
@@ -3743,11 +3897,17 @@ def get_upcoming_fixed_incomes(
 # Unified Fixed Cost & Loan / Lease Helpers on Budget Categories
 # ---------------------------------------------------------------------------
 def compute_fixed_costs_summary(data: dict[str, Any]) -> dict[str, Any]:
-    """Aggregates monthly fixed costs (normalized by frequency) and loan balances across categories."""
+    """Aggregates monthly fixed costs (normalized by frequency, in USD) and loan balances across categories."""
+    fx = get_eur_to_usd_rate(data)
     cats = [c for c in data.get("categories", []) if not c.get("deletedAt") and c.get("isFixedCost")]
     cat_monthly = round_money(
         sum(
-            to_monthly_equivalent(float(c.get("monthlyBudget", 0.0)), str(c.get("frequency") or "monthly"))
+            convert_currency(
+                to_monthly_equivalent(float(c.get("monthlyBudget", 0.0)), str(c.get("frequency") or "monthly")),
+                str(c.get("currency") or "USD"),
+                "USD",
+                fx,
+            )
             for c in cats
         )
     )
@@ -4052,14 +4212,18 @@ def compute_budget_pnl_sheet(
     )
     tot_inc_var = round_money(tot_inc_act - tot_inc_bud)
 
-    # --- SECTION 2: EXPENSES GROUPED BY CATEGORY (1 row per type + Budget Allocation & Status) ---
+    # --- SECTION 2: EXPENSES GROUPED BY CATEGORY (1 row per type, normalized to USD) ---
+    fx_pnl = get_eur_to_usd_rate(data)
     spent_by_cat: dict[str, float] = {}
     count_by_cat: dict[str, int] = {}
     for tx in active_txs:
         if tx.get("type") != "expense":
             continue
         cid = str(tx.get("categoryId") or "cat_other")
-        spent_by_cat[cid] = round_money(spent_by_cat.get(cid, 0.0) + float(tx.get("amount", 0.0)))
+        tx_cur = get_tx_currency(tx, data)
+        tx_rate = float(tx.get("fxEurToUsd") or fx_pnl)
+        amt_usd = convert_currency(float(tx.get("amount", 0.0)), tx_cur, "USD", tx_rate)
+        spent_by_cat[cid] = round_money(spent_by_cat.get(cid, 0.0) + amt_usd)
         count_by_cat[cid] = count_by_cat.get(cid, 0) + 1
 
     expense_cats = sorted(
@@ -4089,7 +4253,8 @@ def compute_budget_pnl_sheet(
         is_fx = bool(cat.get("isFixedCost", False))
         freq = str(cat.get("frequency") or "monthly")
         flbl = FIXED_FREQUENCY_LABEL.get(freq, "Monthly")
-        base_bud = float(cat.get("monthlyBudget", 0.0))
+        cat_cur = str(cat.get("currency") or "USD").strip().upper()
+        base_bud = convert_currency(float(cat.get("monthlyBudget", 0.0)), cat_cur, "USD", fx_pnl)
         monthly_bud = round_money(to_monthly_equivalent(base_bud, freq) if is_fx else base_bud)
         budgeted = round_money(monthly_bud * mult)
         actual = round_money(spent_by_cat.get(cid, 0.0))
@@ -4127,7 +4292,17 @@ def compute_budget_pnl_sheet(
         and str(tr.get("date", ""))[:7] in month_set
     ]
     if ext_transfers:
-        ext_tot = round_money(sum(float(tr.get("amount", 0.0)) for tr in ext_transfers))
+        ext_tot = round_money(
+            sum(
+                convert_currency(
+                    float(tr.get("amount", 0.0)),
+                    str(tr.get("currency") or "USD").strip().upper(),
+                    "USD",
+                    float(tr.get("fxEurToUsd") or fx_pnl),
+                )
+                for tr in ext_transfers
+            )
+        )
         if ext_tot > 0:
             pct, st_txt, st_lvl = _budget_status(0.0, ext_tot)
             regular_expense_rows.append(

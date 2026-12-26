@@ -559,10 +559,11 @@ def test_desktop_gui_startup_smoke(tmp_path: Path, monkeypatch) -> None:
         monkeypatch.setattr(app, "_ask_yesno", lambda *a, **k: True)
         groc_iid = next(i for i in app.budget_sheet_tree.get_children() if "cat_groceries" in i)
         app.budget_sheet_tree.selection_set(groc_iid)
-        monkeypatch.setattr(app, "_ask_float", lambda *a, **k: 0.0)
+        monkeypatch.setattr(app, "_ask_amount_and_currency", lambda *a, **k: (0.0, "EUR"))
         app._budget_edit_projected()
         groc_c = next(c for c in app.data["categories"] if c["id"] == "cat_groceries")
         assert groc_c["monthlyBudget"] == 0.0
+        assert groc_c["currency"] == "EUR"
         monkeypatch.setattr(app, "_ask_float", lambda *a, **k: 225.50)
         app._budget_edit_actual()
         assert app.budget_sheet_tree.item(groc_iid, "values")[3] == "$225.50"
@@ -1700,6 +1701,42 @@ def test_four_cash_categories_individual_brokerage_ira_stock_trades_and_budget_d
     assert ext_map["__ext_transfers__"] == 1000.0
     ext_drill = get_budget_row_transactions(data, "regular_expense", item_id="__ext_transfers__", period_mode="monthly", month_key="2026-12")
     assert len(ext_drill) == 1 and ext_drill[0]["amount"] == 1000.0
+
+    # Verify a Debit account sharing last4 with a Brokerage Cash account rolls its charges into Brokerage Cash
+    data["banks"].append(
+        {"id": "bk_deb_brok1", "accountType": "Debit", "name": "Fidelity Debit", "last4": "3333", "anchorBalance": 0.0, "updatedAt": 1, "deviceId": dev_id}
+    )
+    data["transactions"].append(
+        {"id": "tx_deb_linked", "date": "2026-12-18", "merchant": "Tax Payment", "amount": 200.0, "type": "expense", "categoryId": "cat_groceries", "bankId": "bk_deb_brok1", "creditCardId": "", "paymentMethod": "debit", "updatedAt": 22, "deviceId": dev_id}
+    )
+    bal_rolled = compute_account_balances(data)
+    by_id_rolled = {r["account"]["id"]: r["estimatedBalance"] for r in bal_rolled["rows"]}
+    assert "bk_deb_brok1" not in by_id_rolled
+    assert by_id_rolled["bk_brok1"] == 2800.0  # 3500 - 1000 (ext wire) + 500 (internal in) - 200 (linked debit)
+
+    # Verify offline multi-currency conversion (EUR charge on USD Brokerage Cash deducts EUR * fxEurToUsd in USD;
+    # USD Checking account stays strictly in USD; Cash in Hand in EUR converts cleanly for dual Overview display)
+    from clearbudget_app.engine import convert_currency, format_dual_eur_usd
+    fx_data = create_empty_data("MultiCur")
+    fx_data["settings"]["currencySymbol"] = "€"
+    fx_data["settings"]["fxEurToUsd"] = 1.10
+    fx_dev = fx_data["settings"]["deviceId"]
+    fx_data["banks"] = [
+        {"id": "fx_hand", "accountType": "Cash in Hand", "name": "Wallet", "currency": "EUR", "anchorBalance": 100.0, "updatedAt": 1, "deviceId": fx_dev},
+        {"id": "fx_chk", "accountType": "Checking", "name": "US Bank", "currency": "USD", "anchorBalance": 2000.0, "updatedAt": 1, "deviceId": fx_dev},
+        {"id": "fx_brok", "accountType": "Brokerage Cash", "name": "Broker", "last4": "7699", "currency": "USD", "anchorBalance": 5000.0, "updatedAt": 1, "deviceId": fx_dev},
+    ]
+    fx_data["transactions"] = [
+        {"id": "fx_t1", "date": "2026-12-26", "merchant": "Supermarket", "amount": 50.0, "currency": "EUR", "fxEurToUsd": 1.10, "type": "expense", "categoryId": "cat_groceries", "bankId": "fx_brok", "creditCardId": "", "paymentMethod": "debit", "updatedAt": 2, "deviceId": fx_dev},
+        {"id": "fx_t2", "date": "2026-12-26", "merchant": "US Bill", "amount": 100.0, "currency": "USD", "fxEurToUsd": 1.10, "type": "expense", "categoryId": "cat_other", "bankId": "fx_chk", "creditCardId": "", "paymentMethod": "check", "updatedAt": 3, "deviceId": fx_dev},
+    ]
+    fx_bal = compute_account_balances(fx_data)
+    assert fx_bal["cashInBrokerageUsd"] == 4945.0  # 5000 USD - (50 EUR * 1.10 = 55 USD)
+    assert fx_bal["checkingUsd"] == 1900.0         # 2000 USD - 100 USD (1:1 USD)
+    assert fx_bal["cashInHandEur"] == 100.0
+    assert fx_bal["cashInHandUsd"] == 110.0
+    assert convert_currency(110.0, "USD", "EUR", 1.10) == 100.0
+    assert "$" in format_dual_eur_usd(100.0, "EUR", 1.10) and "€" in format_dual_eur_usd(100.0, "EUR", 1.10)
 
     # Verify V8/V9 migration upgrades legacy cat_stock_purchases cleanly WITHOUT creating duplicates
     old_vault = create_empty_data("Legacy")

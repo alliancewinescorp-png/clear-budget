@@ -41,11 +41,13 @@ from .engine import (
     compute_credit_card_summary,
     compute_fixed_costs_summary,
     compute_fixed_income_summary,
+    convert_currency,
     count_unsynced_changes,
     create_empty_data,
     create_sample_household_data,
     create_sync_pack,
     create_user_profile,
+    currency_code_from_symbol,
     decrypt_sync_pack,
     delete_user_profile,
     detect_installed_browsers,
@@ -54,12 +56,16 @@ from .engine import (
     export_transactions_csv,
     format_account_label,
     format_card_label,
+    format_dual_eur_usd,
     format_money,
     generate_id,
+    get_account_currency,
     get_budget_row_transactions,
     get_default_vault_dir,
+    get_eur_to_usd_rate,
     get_profile_vault_path,
     get_statement_folders,
+    get_tx_currency,
     get_upcoming_expenses,
     get_upcoming_fixed_incomes,
     launch_url_in_preferred_browser,
@@ -68,6 +74,7 @@ from .engine import (
     match_category_by_rules,
     materialize_recurring_expenses,
     merge_sync_pack,
+    symbol_from_currency_code,
     next_recurring_expense_date,
     normalize_bank_url,
     now_ms,
@@ -155,6 +162,9 @@ class ClearBudgetDesktopApp:
         self._sync_theme_globals()
 
         self.month_var = tk.StringVar(value=today_iso()[:7])
+        self._fx_rate_label_var = tk.StringVar(
+            value=f"X-Rate: €1 = ${get_eur_to_usd_rate(self.data):.4f}  [Edit]"
+        )
         self.status_var = tk.StringVar(
             value=f"Local vault: {self.vault_path.name} · 0 cookies · 0 cloud calls"
         )
@@ -267,6 +277,61 @@ class ClearBudgetDesktopApp:
     ) -> str | None:
         return sera_input_box(parent or self.root, self.prefs, title, prompt, initial=initial, show=show)
 
+    def _ask_amount_and_currency(
+        self,
+        title: str,
+        prompt: str,
+        initial_amt: float = 0.0,
+        initial_cur: str = "USD",
+        parent: tk.Misc | None = None,
+    ) -> tuple[float, str] | None:
+        win, outer = self._create_themed_dialog(title, 440, 235, parent=parent)
+        body = tk.Frame(outer, bg=SURFACE)
+        body.pack(fill="both", expand=True, padx=16, pady=12)
+        body.columnconfigure(1, weight=1)
+
+        tk.Label(body, text=prompt, bg=SURFACE, fg=FG, font=self._font(-1), wraplength=390, justify="left").grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=(0, 10)
+        )
+
+        amt_v = tk.StringVar(value=f"{float(initial_amt):.2f}")
+        cur_v = tk.StringVar(value="EUR (€)" if str(initial_cur).upper() == "EUR" else "USD ($)")
+
+        tk.Label(body, text="Amount:", bg=SURFACE, fg=MUTED, font=self._font(-1, bold=True)).grid(
+            row=1, column=0, sticky="w", pady=4, padx=(0, 10)
+        )
+        ent = self._entry(body, amt_v, width=22)
+        ent.grid(row=1, column=1, sticky="ew", pady=4)
+
+        tk.Label(body, text="Currency:", bg=SURFACE, fg=MUTED, font=self._font(-1, bold=True)).grid(
+            row=2, column=0, sticky="w", pady=4, padx=(0, 10)
+        )
+        self._dropdown(body, cur_v, ["USD ($)", "EUR (€)"], width=22).grid(row=2, column=1, sticky="ew", pady=4)
+
+        res: dict[str, tuple[float, str] | None] = {"val": None}
+
+        def ok(_e: Any = None) -> None:
+            raw = amt_v.get().replace("$", "").replace("€", "").replace("£", "").replace(",", "").strip()
+            try:
+                val = 0.0 if raw == "" else round_money(float(raw))
+                if val < 0:
+                    raise ValueError
+            except ValueError:
+                self._error("Invalid Amount", "Please enter 0, 0.00, or a positive number.", parent=win)
+                return
+            ccode = "EUR" if "EUR" in cur_v.get().upper() else "USD"
+            res["val"] = (val, ccode)
+            win.destroy()
+
+        btns = tk.Frame(body, bg=SURFACE)
+        btns.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(14, 0))
+        self._btn(btns, "Cancel", win.destroy, small=True).pack(side="left")
+        self._btn(btns, "OK", ok, primary=True, small=True).pack(side="right")
+        ent.bind_entry("<Return>", ok)
+        ent.focus_set()
+        win.wait_window()
+        return res["val"]
+
     def _ask_float(
         self, title: str, prompt: str, initial: float = 0.0, min_val: float = 0.0, parent: tk.Misc | None = None
     ) -> float | None:
@@ -345,6 +410,21 @@ class ClearBudgetDesktopApp:
             self.status_var.set(status_msg)
         self.refresh_all()
 
+    def _edit_fx_rate_dialog(self, parent: tk.Misc | None = None) -> None:
+        cur_rate = get_eur_to_usd_rate(self.data)
+        new_r = self._ask_float(
+            "Edit Offline Exchange Rate (EUR → USD)",
+            "Enter USD value of 1 Euro (e.g. 1.08 means €1.00 = $1.08).\n100% offline — zero internet calls:",
+            initial=cur_rate,
+            min_val=0.05,
+            parent=parent,
+        )
+        if new_r is None:
+            return
+        self.data.setdefault("settings", {})["fxEurToUsd"] = round(float(new_r), 4)
+        self.data["settings"]["updatedAt"] = now_ms()
+        self.persist(f"Updated offline X-Rate: €1.00 = ${float(new_r):.4f}.")
+
     def _create_themed_dialog(
         self,
         title: str,
@@ -386,12 +466,29 @@ class ClearBudgetDesktopApp:
             parent_bg=BG,
         )
         outer_card.pack(fill="both", expand=True, padx=6, pady=6)
-        setattr(win, "_sera_body", outer_card.body)
+
+        # Global live offline X-Rate bar at top-right of every ClearBudget window
+        fx_bar = tk.Frame(outer_card.body, bg=SURFACE)
+        fx_bar.pack(fill="x", padx=10, pady=(4, 0))
+        fx_lbl = tk.Label(
+            fx_bar,
+            textvariable=self._fx_rate_label_var,
+            bg=SURFACE,
+            fg=BORDER,
+            font=self._font(-2, bold=True),
+            cursor="hand2",
+        )
+        fx_lbl.pack(side="right")
+        fx_lbl.bind("<Button-1>", lambda _e, w=win: self._edit_fx_rate_dialog(parent=w))
+
+        content_frame = tk.Frame(outer_card.body, bg=SURFACE)
+        content_frame.pack(fill="both", expand=True)
+        setattr(win, "_sera_body", content_frame)
         if singleton_key:
             self._singleton_windows[singleton_key] = win
         win.lift()
         win.focus_force()
-        return win, outer_card.body
+        return win, content_frame
 
     def _register_window_refresher(self, win: tk.Toplevel, fn: Callable[[], None]) -> None:
         self._open_refreshers = [(w, f) for (w, f) in self._open_refreshers if w != win]
@@ -649,6 +746,17 @@ class ClearBudgetDesktopApp:
         u_lbl.pack(side="left", padx=(0, 10))
         u_lbl.bind("<Button-1>", lambda _e: self.switch_user_account())
 
+        fx_main_lbl = tk.Label(
+            right,
+            textvariable=self._fx_rate_label_var,
+            bg=BG,
+            fg=BORDER,
+            font=self._font(-2, bold=True),
+            cursor="hand2",
+        )
+        fx_main_lbl.pack(side="left", padx=(0, 10))
+        fx_main_lbl.bind("<Button-1>", lambda _e: self._edit_fx_rate_dialog(parent=self.root))
+
         help_lbl = tk.Label(
             right, text="? Privacy", bg=BG, fg=MUTED, font=self._font(-1, bold=True), cursor="hand2"
         )
@@ -810,15 +918,81 @@ class ClearBudgetDesktopApp:
             w.destroy()
             self.open_personalize_window()
 
+        def _go_archive(w: tk.Toplevel) -> None:
+            w.destroy()
+            self.archive_year_backup(parent=self.root)
+
         self._open_choice_hub(
             "SETTINGS",
-            "Manage accounts, devices & display preferences",
+            "Manage accounts, devices, display & year-end archives",
             [
                 ("ACCOUNTS & CARDS", _go_accts),
                 ("DEVICES", _go_dev),
                 ("PERSONALIZE DISPLAY", _go_pers),
+                ("ARCHIVE YEAR BACKUP", _go_archive),
             ],
             singleton_key="menu_settings",
+        )
+
+    def archive_year_backup(self, parent: tk.Misc | None = None) -> None:
+        """
+        Saves a complete offline year-end archive (restore-ready JSON vault snapshot,
+        Annual Budget Statement CSV, and full-year Transactions CSV) without altering
+        the live vault.
+        """
+        default_yr = today_iso()[:4]
+        yr_raw = self._ask_string(
+            "Archive Year Backup",
+            "Enter the 4-digit year to archive (e.g. 2026).\n"
+            "Saves a full vault backup + Annual Budget Statement CSV + Year Transactions CSV\n"
+            "without changing your live vault:",
+            initial=default_yr,
+            parent=parent,
+        )
+        if not yr_raw or not yr_raw.strip():
+            return
+        yr = yr_raw.strip()
+        if not (len(yr) == 4 and yr.isdigit()):
+            self._error("Invalid Year", "Please enter a valid 4-digit year (e.g. 2026).", parent=parent)
+            return
+
+        default_arch_root = self.vault_dir / "Archives"
+        default_arch_root.mkdir(parents=True, exist_ok=True)
+        chosen_dir = filedialog.askdirectory(
+            parent=parent or self.root,
+            initialdir=str(default_arch_root),
+            title=f"Choose Folder for ClearBudget {yr} Archive",
+        )
+        if not chosen_dir:
+            return
+
+        stamp = dt.datetime.now().strftime("%Y%m%d-%H%M")
+        arch_dir = Path(chosen_dir) / f"ClearBudget-{yr}-Archive-{stamp}"
+        arch_dir.mkdir(parents=True, exist_ok=True)
+
+        vault_copy = arch_dir / f"ClearBudget-{yr}-Vault-Backup.json"
+        save_vault(self.data, vault_copy)
+
+        budget_csv = arch_dir / f"ClearBudget-{yr}-Budget-Statement.csv"
+        export_budget_pnl_csv(self.data, budget_csv, period_mode="annual", month_key=f"{yr}-12", symbol="$")
+
+        yr_txs = [
+            t
+            for t in self.data.get("transactions", [])
+            if not t.get("deletedAt") and str(t.get("date", "")).startswith(f"{yr}-")
+        ]
+        tx_csv = arch_dir / f"ClearBudget-{yr}-Transactions.csv"
+        tx_cnt = export_transactions_csv(self.data, tx_csv, transactions=yr_txs)
+
+        self._info(
+            f"{yr} Archive Saved",
+            f"Your {yr} year-end archive was saved locally (0 cloud calls):\n\n"
+            f"Folder: {arch_dir}\n\n"
+            f"• {vault_copy.name} (full restore-ready vault backup)\n"
+            f"• {budget_csv.name} (Annual Budget Statement)\n"
+            f"• {tx_csv.name} ({tx_cnt} transactions from {yr})\n\n"
+            "Your live vault is untouched and ready for the new year.",
+            parent=parent,
         )
 
     def open_devices_menu(self) -> None:
@@ -1022,6 +1196,8 @@ class ClearBudgetDesktopApp:
 
     def refresh_all(self) -> None:
         self.month_var.set(today_iso()[:7])
+        if hasattr(self, "_fx_rate_label_var"):
+            self._fx_rate_label_var.set(f"X-Rate: €1 = ${get_eur_to_usd_rate(self.data):.4f}  [Edit]")
         trip = str(self.data["settings"].get("activeTripTag", "")).strip()
         if trip:
             self.trip_badge.config(text=f"Trip: #{trip}")
@@ -1442,7 +1618,7 @@ class ClearBudgetDesktopApp:
         strip = strip_wrap.body
         strip_left = tk.Frame(strip, bg=BG)
         strip_left.pack(side="left", fill="x", expand=True, padx=6, pady=2)
-        cashflow_lbl = tk.Label(strip_left, text="", bg=BG, fg=FG, font=self._font(0, bold=True), anchor="w")
+        cashflow_lbl = tk.Label(strip_left, text="", bg=BG, fg=FG, font=self._font(-2, bold=True), anchor="w")
         cashflow_lbl.pack(fill="x")
         proj_lbl = tk.Label(strip_left, text="", bg=BG, fg=MUTED, font=self._font(-1), anchor="w")
         proj_lbl.pack(fill="x", pady=(2, 0))
@@ -1467,10 +1643,10 @@ class ClearBudgetDesktopApp:
         tree = ttk.Treeview(u_box, columns=ucols, show="headings", selectmode="browse")
         self.upcoming_tree = tree
         for cid, lbl, w in [
-            ("due", "Date", 145),
-            ("name", "Upcoming Deposit / Expense / CC Closing", 430),
-            ("kind", "Type", 180),
-            ("amount", "Amount", 130),
+            ("due", "Date", 140),
+            ("name", "Upcoming Deposit / Expense / CC Closing", 385),
+            ("kind", "Type", 165),
+            ("amount", "Amount ($ / €)", 195),
         ]:
             tree.heading(cid, text=lbl)
             tree.column(cid, width=w, anchor="e" if cid == "amount" else "w")
@@ -1482,15 +1658,35 @@ class ClearBudgetDesktopApp:
         up_footer = tk.Label(uc, text="", bg=BG, fg=MUTED, font=self._font(-1), anchor="w")
         up_footer.pack(fill="x", padx=6, pady=(0, 2))
 
+        def edit_fx_rate() -> None:
+            cur_rate = get_eur_to_usd_rate(self.data)
+            new_r = self._ask_float(
+                "Edit Offline Exchange Rate (EUR → USD)",
+                "Enter USD value of 1 Euro (e.g. 1.08 means €1.00 = $1.08).\n100% offline — no internet calls:",
+                initial=cur_rate,
+                min_val=0.05,
+                parent=win,
+            )
+            if new_r is None:
+                return
+            self.data.setdefault("settings", {})["fxEurToUsd"] = round(float(new_r), 4)
+            self.data["settings"]["updatedAt"] = now_ms()
+            self.persist(f"Updated offline FX rate: €1.00 = ${float(new_r):.4f}.")
+
         foot = tk.Frame(body, bg=SURFACE)
         foot.pack(fill="x")
         sample_btn = self._btn(foot, "Load Sample Household", self.load_sample_data, small=True)
         self._btn(foot, "All Transactions...", self.open_all_transactions_window, small=True).pack(side="left", padx=(0, 8))
+        fx_btn = self._btn(foot, f"FX: €1 = ${get_eur_to_usd_rate(self.data):.2f} [Edit]", edit_fx_rate, small=True)
+        fx_btn.pack(side="left", padx=(0, 8))
         self._btn(foot, "Close", win.destroy, small=True).pack(side="right")
 
         def refresh_overview() -> None:
             mk = today_iso()[:7]
             sym = self._sym()
+            vault_cur = currency_code_from_symbol(sym)
+            fx = get_eur_to_usd_rate(self.data)
+            fx_btn.set_text(f"FX: €1 = ${fx:.2f} [Edit]")
             summary = compute_cash_flow_summary(self.data, mk)
             acct_bal = compute_account_balances(self.data)
             cc_sum = compute_credit_card_summary(self.data)
@@ -1503,97 +1699,146 @@ class ClearBudgetDesktopApp:
             else:
                 sample_btn.pack_forget()
 
-            # 1. Cash in Hand (completely separate from Bank & Brokerage — click Edit to set, $0.00 allowed)
+            def _dual_card_sub(rows_list: list[dict[str, Any]], empty_msg: str, extra_prefix: str = "") -> str:
+                lines: list[str] = []
+                if extra_prefix:
+                    lines.append(extra_prefix)
+                if rows_list:
+                    for r in rows_list[:3]:
+                        rcur = r.get("currency", "USD")
+                        lines.append(f"{r['label']}: {format_dual_eur_usd(r['estimatedBalance'], rcur, fx)}")
+                    if len(rows_list) > 3:
+                        lines.append(f"+{len(rows_list) - 3} more acct(s)")
+                elif not extra_prefix:
+                    lines.append(empty_msg)
+                return "\n".join(lines)
+
+            # 1. Cash in Hand (vault currency primary — € in EUR vaults, $ in USD vaults — plus the other currency)
             hand_rows = acct_bal.get("cashInHandRows", [])
-            hand_tot = acct_bal.get("cashInHandTotal", 0.0)
+            hand_eur = acct_bal.get("cashInHandEur", 0.0)
+            hand_usd = acct_bal.get("cashInHandUsd", 0.0)
             hand_v, hand_sub = kpi_labels["cash_hand"]
-            hand_v.config(text=format_money(hand_tot, sym), fg=DANGER if hand_tot < 0 else ACCENT)
-            hand_sub.config(
-                text="\n".join(f"{r['label']}: {format_money(r['estimatedBalance'], sym)}" for r in hand_rows[:3])
-                if hand_rows else "Wallet / Cash on Hand · Click Edit to set"
-            )
-
-            # 2. Cash in Bank (Checking ONLY — Debit removed since Brokerage Cash funds Brokerage Debit)
-            chk_rows = [r for r in acct_bal["rows"] if r["accountType"] == "Checking"]
-            chk_tot = acct_bal.get("checkingTotal", 0.0)
-            cash_v, cash_sub = kpi_labels["cash"]
-            cash_v.config(text=format_money(chk_tot, sym), fg=DANGER if chk_tot < 0 else ACCENT)
-            if chk_rows:
-                chk_lines = [f"{r['label']}: {format_money(r['estimatedBalance'], sym)}" for r in chk_rows[:3]]
-                if len(chk_rows) > 3:
-                    chk_lines.append(f"+{len(chk_rows) - 3} more checking acct(s)")
-                cash_sub.config(text="\n".join(chk_lines))
+            if vault_cur == "EUR":
+                hand_v.config(text=format_money(hand_eur, "€"), fg=DANGER if hand_eur < 0 else ACCENT)
+                hand_sec = f"USD: {format_money(hand_usd, '$')}"
             else:
-                cash_sub.config(text="No Checking account added yet")
-
-            # 3. Savings & CDs
-            sav_cd_rows = [r for r in acct_bal["rows"] if r["accountType"] in ("Savings", "CD")]
-            sav_cd_tot = round_money(acct_bal.get("savingsTotal", 0.0) + acct_bal.get("cdTotal", 0.0))
-            cd_v, cd_sub = kpi_labels["cds"]
-            cd_v.config(text=format_money(sav_cd_tot, sym))
-            cd_sub.config(
-                text="\n".join(f"{r['label']}: {format_money(r['estimatedBalance'], sym)}" for r in sav_cd_rows[:3])
-                if sav_cd_rows else "No Savings or CDs added yet"
+                hand_v.config(text=format_money(hand_usd, "$"), fg=DANGER if hand_usd < 0 else ACCENT)
+                hand_sec = f"EUR: {format_money(hand_eur, '€')}"
+            hand_sub.config(
+                text=_dual_card_sub(
+                    hand_rows,
+                    f"{hand_sec} · Click [Edit] to set",
+                    extra_prefix=hand_sec,
+                )
             )
 
-            # 4. Brokerage Cash (available for Brokerage Debit — each Brokerage acct updated individually)
+            # 2. Cash in Bank (Checking ONLY — USD primary + EUR equivalent)
+            chk_rows = [r for r in acct_bal["rows"] if r["accountType"] == "Checking"]
+            chk_usd = acct_bal.get("checkingUsd", acct_bal.get("checkingTotal", 0.0))
+            chk_eur = acct_bal.get("checkingEur", convert_currency(chk_usd, "USD", "EUR", fx))
+            cash_v, cash_sub = kpi_labels["cash"]
+            cash_v.config(text=format_money(chk_usd, "$"), fg=DANGER if chk_usd < 0 else ACCENT)
+            cash_sub.config(
+                text=_dual_card_sub(
+                    chk_rows,
+                    f"EUR: {format_money(chk_eur, '€')} · No Checking acct yet",
+                    extra_prefix=f"EUR: {format_money(chk_eur, '€')}",
+                )
+            )
+
+            # 3. Savings & CDs (USD primary + EUR equivalent)
+            sav_cd_rows = [r for r in acct_bal["rows"] if r["accountType"] in ("Savings", "CD")]
+            sav_cd_usd = round_money(acct_bal.get("savingsUsd", 0.0) + acct_bal.get("cdUsd", 0.0))
+            sav_cd_eur = round_money(acct_bal.get("savingsEur", 0.0) + acct_bal.get("cdEur", 0.0))
+            cd_v, cd_sub = kpi_labels["cds"]
+            cd_v.config(text=format_money(sav_cd_usd, "$"))
+            cd_sub.config(
+                text=_dual_card_sub(
+                    sav_cd_rows,
+                    f"EUR: {format_money(sav_cd_eur, '€')} · No Savings/CDs yet",
+                    extra_prefix=f"EUR: {format_money(sav_cd_eur, '€')}",
+                )
+            )
+
+            # 4. Brokerage Cash (USD primary + EUR equivalent — available for Brokerage Debit)
             brok_rows = acct_bal.get("brokerageCashRows", [])
             brok_v, brok_sub = kpi_labels["brokerage"]
-            brok_tot = acct_bal.get("cashInBrokerageTotal", acct_bal["brokerageTotal"])
-            brok_v.config(text=format_money(brok_tot, sym), fg=DANGER if brok_tot < 0 else BORDER)
+            brok_usd = acct_bal.get("cashInBrokerageUsd", acct_bal["brokerageTotal"])
+            brok_eur = acct_bal.get("cashInBrokerageEur", convert_currency(brok_usd, "USD", "EUR", fx))
+            brok_v.config(text=format_money(brok_usd, "$"), fg=DANGER if brok_usd < 0 else BORDER)
             brok_sub.config(
-                text="\n".join(f"{r['label']}: {format_money(r['estimatedBalance'], sym)}" for r in brok_rows[:3])
-                if brok_rows else "No Brokerage account added yet"
+                text=_dual_card_sub(
+                    brok_rows,
+                    f"EUR: {format_money(brok_eur, '€')} · No Brokerage acct yet",
+                    extra_prefix=f"EUR: {format_money(brok_eur, '€')}",
+                )
             )
 
-            # 5. Brokerage Stocks (Approx.)
+            # 5. Brokerage Stocks (Approx. — USD primary + EUR equivalent)
             brok_stk_rows = acct_bal.get("brokerageStocksRows", [])
-            bstk_val = (
-                acct_bal.get("brokerageStocksAccountTotal", 0.0)
+            bstk_usd = (
+                round_money(sum(r["estimatedUsd"] for r in brok_stk_rows))
                 if brok_stk_rows
                 else round_money(float(self.data.get("settings", {}).get("brokerageStocksApprox", 0.0)))
             )
+            bstk_eur = convert_currency(bstk_usd, "USD", "EUR", fx)
             bstk_v, bstk_sub = kpi_labels["brokerage_stocks"]
-            bstk_v.config(text=format_money(bstk_val, sym))
+            bstk_v.config(text=format_money(bstk_usd, "$"))
             bstk_sub.config(
-                text="\n".join(f"{r['label']}: {format_money(r['estimatedBalance'], sym)}" for r in brok_stk_rows[:3])
-                if brok_stk_rows else "Approx. market value · Click [Edit] to update"
+                text=_dual_card_sub(
+                    brok_stk_rows,
+                    f"EUR: {format_money(bstk_eur, '€')} · Click [Edit] to update",
+                    extra_prefix=f"EUR: {format_money(bstk_eur, '€')}",
+                )
             )
 
-            # 6. IRA Cash (each IRA account updated individually)
+            # 6. IRA Cash (USD primary + EUR equivalent)
             ira_rows = acct_bal.get("iraCashRows", [])
             ira_v, ira_sub = kpi_labels["ira"]
-            ira_tot = acct_bal.get("cashInIraTotal", acct_bal["iraTotal"])
-            ira_v.config(text=format_money(ira_tot, sym), fg=DANGER if ira_tot < 0 else BORDER)
+            ira_usd = acct_bal.get("iraUsd", acct_bal["iraTotal"])
+            ira_eur = acct_bal.get("iraEur", convert_currency(ira_usd, "USD", "EUR", fx))
+            ira_v.config(text=format_money(ira_usd, "$"), fg=DANGER if ira_usd < 0 else BORDER)
             ira_sub.config(
-                text="\n".join(f"{r['label']}: {format_money(r['estimatedBalance'], sym)}" for r in ira_rows[:3])
-                if ira_rows else "No IRA account added yet"
+                text=_dual_card_sub(
+                    ira_rows,
+                    f"EUR: {format_money(ira_eur, '€')} · No IRA acct yet",
+                    extra_prefix=f"EUR: {format_money(ira_eur, '€')}",
+                )
             )
 
-            # 7. IRA Stocks (Approx.)
-            istk_val = round_money(float(self.data.get("settings", {}).get("iraStocksApprox", 0.0)))
+            # 7. IRA Stocks (Approx. — USD primary + EUR equivalent)
+            istk_usd = round_money(float(self.data.get("settings", {}).get("iraStocksApprox", 0.0)))
+            istk_eur = convert_currency(istk_usd, "USD", "EUR", fx)
             istk_v, istk_sub = kpi_labels["ira_stocks"]
-            istk_v.config(text=format_money(istk_val, sym))
-            istk_sub.config(text="Approx. market value · Click Edit to update")
+            istk_v.config(text=format_money(istk_usd, "$"))
+            istk_sub.config(text=f"EUR: {format_money(istk_eur, '€')}\nApprox. market value · Click [Edit]")
 
+            # 8. CC Debt (USD primary + EUR equivalent)
+            cc_debt_usd = cc_sum["totalDebt"]
+            cc_debt_eur = convert_currency(cc_debt_usd, "USD", "EUR", fx)
             cc_v, cc_sub = kpi_labels["cc_debt"]
-            cc_v.config(text=format_money(cc_sum["totalDebt"], sym), fg=WARN if cc_sum["totalDebt"] > 0 else ACCENT)
+            cc_v.config(text=format_money(cc_debt_usd, "$"), fg=WARN if cc_debt_usd > 0 else ACCENT)
             if cc_sum["rows"]:
                 next_close = min(r["cycleEnd"] for r in cc_sum["rows"])
-                cc_sub.config(text=f"Cycle Charges: {format_money(cc_sum['totalCycleCharges'], sym)} · Next Close: {next_close}")
+                cc_sub.config(
+                    text=(
+                        f"EUR: {format_money(cc_debt_eur, '€')}\n"
+                        f"Cycle: {format_dual_eur_usd(cc_sum['totalCycleCharges'], 'USD', fx)} · Close: {next_close}"
+                    )
+                )
             else:
-                cc_sub.config(text="No Credit Cards added yet")
+                cc_sub.config(text=f"EUR: {format_money(cc_debt_eur, '€')}\nNo Credit Cards added yet")
 
             interims = [t for t in active_txs if t.get("verificationStatus") == "interim"]
             m_safe = summary["monthlySafeToSpend"]
             rem_fi = summary.get("remainingFixedIncome", 0.0)
-            fi_part = f" + Pending Fixed Inc: {format_money(rem_fi, sym)}" if rem_fi > 0 else ""
+            fi_part = f" + Pending Fixed Inc: {format_dual_eur_usd(rem_fi, 'USD', fx)}" if rem_fi > 0 else ""
             cashflow_lbl.config(
                 text=(
-                    f"LEFT TO SPEND THIS MONTH: {format_money(m_safe, sym)}   ·   "
-                    f"Received: {format_money(summary['income'], sym)}{fi_part}   −   "
-                    f"Spent: {format_money(summary['expenses'], sym)}   −   "
-                    f"Unpaid Fixed: {format_money(summary['unpaidFixedCosts'], sym)}"
+                    f"LEFT TO SPEND THIS MONTH: {format_dual_eur_usd(m_safe, 'USD', fx)}   ·   "
+                    f"Received: {format_dual_eur_usd(summary['income'], 'USD', fx)}{fi_part}   −   "
+                    f"Spent: {format_dual_eur_usd(summary['expenses'], 'USD', fx)}   −   "
+                    f"Unpaid Fixed: {format_dual_eur_usd(summary['unpaidFixedCosts'], 'USD', fx)}"
                 ),
                 fg=DANGER if m_safe < 0 else FG,
             )
@@ -1601,13 +1846,13 @@ class ClearBudgetDesktopApp:
             fc_mo = fc_sum["totalMonthlyFixed"]
             net_mo = summary.get("projectedNextMonthNet", round_money(fi_mo - fc_mo))
             one_time = summary.get("oneTimeIncome", 0.0)
-            ot_part = f"   ·   One-Time Income This Month: {format_money(one_time, sym)}" if one_time > 0 else ""
+            ot_part = f"   ·   One-Time Income: {format_dual_eur_usd(one_time, 'USD', fx)}" if one_time > 0 else ""
             sgn_net = "+" if net_mo >= 0 else "-"
             proj_lbl.config(
                 text=(
-                    f"Monthly Projection: Fixed Income {format_money(fi_mo, sym)}/mo  −  "
-                    f"Fixed Expenses {format_money(fc_mo, sym)}/mo  =  "
-                    f"Projected Net {sgn_net}{format_money(abs(net_mo), sym)}/mo{ot_part}"
+                    f"Monthly Projection: Fixed Income {format_dual_eur_usd(fi_mo, 'USD', fx)}/mo  −  "
+                    f"Fixed Expenses {format_dual_eur_usd(fc_mo, 'USD', fx)}/mo  =  "
+                    f"Projected Net {sgn_net}{format_dual_eur_usd(abs(net_mo), 'USD', fx)}/mo{ot_part}"
                 ),
                 fg=ACCENT if net_mo >= 0 else WARN,
             )
@@ -1620,23 +1865,26 @@ class ClearBudgetDesktopApp:
                 up_incomes + up_expenses,
                 key=lambda x: (x["dueDate"], 0 if x.get("isIncome") else 1, str(x["name"]).lower()),
             )
-            tot_in = 0.0
-            tot_out = 0.0
+            tot_in_usd = 0.0
+            tot_out_usd = 0.0
             for idx, item in enumerate(combined):
                 days = int(item["daysUntil"])
                 when = f"{item['dueDate']} (Today)" if days == 0 else f"{item['dueDate']} (+{days}d)"
                 is_inc = bool(item.get("isIncome"))
-                amt_txt = f"+{format_money(item['amount'], sym)}" if is_inc else f"-{format_money(item['amount'], sym)}"
+                item_cur = str(item.get("currency") or "USD").strip().upper()
+                dual_amt = format_dual_eur_usd(item["amount"], item_cur, fx)
+                amt_txt = f"+{dual_amt}" if is_inc else f"-{dual_amt}"
                 tree.insert("", "end", iid=f"up_{idx}", values=(when, item["name"], item["kind"], amt_txt))
+                amt_usd = convert_currency(float(item["amount"]), item_cur, "USD", fx)
                 if is_inc:
-                    tot_in = round_money(tot_in + float(item["amount"]))
+                    tot_in_usd = round_money(tot_in_usd + amt_usd)
                 else:
-                    tot_out = round_money(tot_out + float(item["amount"]))
+                    tot_out_usd = round_money(tot_out_usd + amt_usd)
             up_footer.config(
                 text=(
                     f"{len(combined)} upcoming item(s) in next 35 days  ·  "
-                    f"Expected Fixed Deposits: +{format_money(tot_in, sym)}  ·  "
-                    f"Upcoming Expenses / CC Closing: -{format_money(tot_out, sym)}"
+                    f"Expected Fixed Deposits: +{format_dual_eur_usd(tot_in_usd, 'USD', fx)}  ·  "
+                    f"Upcoming Expenses / CC Closing: -{format_dual_eur_usd(tot_out_usd, 'USD', fx)}"
                     if combined else "No due dates scheduled yet — add Fixed Income, Fixed Expenses, or CC Closing Dates."
                 )
             )
@@ -1814,21 +2062,22 @@ class ClearBudgetDesktopApp:
             prev_sel = tree.selection()
             tree.delete(*tree.get_children())
             row_meta.clear()
-            sym = self._sym()
+            sym = "$"
+            fx = get_eur_to_usd_rate(self.data)
             pnl = compute_budget_pnl_sheet(self.data, period_mode=state["mode"], month_key=state["month_key"])
-            period_lbl.config(text=f"Budget Statement  ·  {pnl['periodLabel']}")
+            period_lbl.config(text=f"Budget Statement (USD $)  ·  {pnl['periodLabel']}")
             show_z = bool(show_zero_var.get())
 
-            # Update 3 Budget Statement KPI cards
+            # Update 3 Budget Statement KPI cards (USD primary + EUR equivalent)
             iv, isub = pnl_kpis["inc"]
-            iv.config(text=format_money(pnl["totalIncomeActual"], sym))
+            iv.config(text=format_dual_eur_usd(pnl["totalIncomeActual"], "USD", fx))
             isub.config(
                 text=f"Projected: {format_money(pnl['totalIncomeBudgeted'], sym)}  ·  Over/Under: {_fmt_signed(pnl['totalIncomeVariance'], sym)}"
             )
 
             ev, esub = pnl_kpis["exp"]
             ev.config(
-                text=format_money(pnl["totalExpenseActual"], sym),
+                text=format_dual_eur_usd(pnl["totalExpenseActual"], "USD", fx),
                 fg=DANGER if pnl["totalExpenseVariance"] < 0 else WARN,
             )
             exp_pct = int(round((pnl["totalExpenseActual"] / pnl["totalExpenseBudgeted"]) * 100)) if pnl["totalExpenseBudgeted"] > 0 else 0
@@ -1837,7 +2086,12 @@ class ClearBudgetDesktopApp:
             )
 
             nv, nsub = pnl_kpis["net"]
-            nv.config(text=_fmt_signed(pnl["netActual"], sym), fg=ACCENT if pnl["netActual"] >= 0 else DANGER)
+            net_act = pnl["netActual"]
+            net_sgn = "+" if net_act >= 0 else "-"
+            nv.config(
+                text=f"{net_sgn}{format_dual_eur_usd(abs(net_act), 'USD', fx)}",
+                fg=ACCENT if net_act >= 0 else DANGER,
+            )
             nsub.config(
                 text=f"Projected Net: {_fmt_signed(pnl['netBudgeted'], sym)}  ·  Savings Rate: {pnl['savingsRateActualPct']:.1f}%"
             )
@@ -2011,22 +2265,30 @@ class ClearBudgetDesktopApp:
             sym_clean = self._sym().strip()
 
             if rk in ("fixed_expense", "regular_expense"):
+                if item_id == "__ext_transfers__":
+                    self.open_budget_category_entries_window(
+                        meta, period_mode=state["mode"], month_key=state["month_key"], parent=win
+                    )
+                    return
                 cat = next((c for c in self.data.get("categories", []) if c["id"] == item_id), None)
                 if not cat:
                     self._info("Cannot Edit Row", f"No editable category found for '{item_name}'.", parent=win)
                     return
-                new_val = self._ask_float(
+                picked = self._ask_amount_and_currency(
                     "Edit Projected Monthly Budget",
-                    f"Projected monthly budget for '{cat['name']}' ({sym_clean}, 0 or 0.00 allowed):",
-                    initial=float(cat.get("monthlyBudget", 0.0)),
-                    min_val=0.0,
+                    f"Projected monthly budget for '{cat['name']}' (0 or 0.00 allowed):",
+                    initial_amt=float(cat.get("monthlyBudget", 0.0)),
+                    initial_cur=str(cat.get("currency") or "USD"),
                     parent=win,
                 )
-                if new_val is None:
+                if picked is None:
                     return
+                new_val, new_cur = picked
                 cat["monthlyBudget"] = round_money(new_val)
+                cat["currency"] = new_cur
                 cat["updatedAt"] = now_ms()
-                self.persist(f"Set Projected for '{cat['name']}' to {format_money(new_val, self._sym())}.")
+                csym = symbol_from_currency_code(new_cur)
+                self.persist(f"Set Projected for '{cat['name']}' to {format_money(new_val, csym)} ({new_cur}).")
                 return
 
             # Income row (Pay, Social Security / Pension, Interests, Rents, Stock Sales, etc.)
@@ -2508,10 +2770,11 @@ class ClearBudgetDesktopApp:
                 else:
                     acct = str(tx.get("paymentLabel") or t_kind)
                 st = "Interim" if tx.get("verificationStatus") == "interim" else "Verified ✓"
+                tx_sym = symbol_from_currency_code(get_tx_currency(tx, self.data))
                 amt_txt = (
-                    f"+{format_money(tx.get('amount', 0.0), sym)}"
+                    f"+{format_money(tx.get('amount', 0.0), tx_sym)}"
                     if is_income
-                    else f"-{format_money(tx.get('amount', 0.0), sym)}"
+                    else f"-{format_money(tx.get('amount', 0.0), tx_sym)}"
                 )
                 tree.insert(
                     "",
@@ -2818,8 +3081,12 @@ class ClearBudgetDesktopApp:
                     continue
                 if q and q not in f"{tx.get('merchant', '')} {acct} {cname} {chan} {tx.get('date', '')}".lower():
                     continue
+                fx = get_eur_to_usd_rate(self.data)
+                tx_cur = get_tx_currency(tx, self.data)
+                tx_sym = symbol_from_currency_code(tx_cur)
                 amt = round_money(float(tx.get("amount", 0.0)))
-                by_chan[chan] = round_money(by_chan.get(chan, 0.0) + amt)
+                amt_usd = convert_currency(amt, tx_cur, "USD", float(tx.get("fxEurToUsd") or fx))
+                by_chan[chan] = round_money(by_chan.get(chan, 0.0) + amt_usd)
                 merch_disp = f"{tx.get('merchant', '')} [Interim]" if tx.get("verificationStatus") == "interim" else tx.get("merchant", "")
                 enriched.append(
                     {
@@ -2834,12 +3101,15 @@ class ClearBudgetDesktopApp:
                         "category": cname.lower(),
                         "cat_disp": cname,
                         "amount": amt,
+                        "amt_sym": tx_sym,
+                        "amt_usd": amt_usd,
                         "receipt": "yes" if tx.get("receiptId") else "no",
                         "rcpt_disp": "Yes" if tx.get("receiptId") else "—",
                     }
                 )
 
             # Include external outgoing transfers (Wire / SWIFT / External ACH) under their source account channel
+            fx_all = get_eur_to_usd_rate(self.data)
             for tr in self.data.get("transfers", []):
                 if tr.get("deletedAt") or str(tr.get("toAccountId") or "").strip():
                     continue
@@ -2857,8 +3127,11 @@ class ClearBudgetDesktopApp:
                     continue
                 if q and q not in f"{recip} {purp} {acct} {cname} {chan} {tr.get('date', '')}".lower():
                     continue
+                tr_cur = str(tr.get("currency") or "USD").strip().upper()
+                tr_sym = symbol_from_currency_code(tr_cur)
                 amt = round_money(float(tr.get("amount", 0.0)))
-                by_chan[chan] = round_money(by_chan.get(chan, 0.0) + amt)
+                amt_usd = convert_currency(amt, tr_cur, "USD", float(tr.get("fxEurToUsd") or fx_all))
+                by_chan[chan] = round_money(by_chan.get(chan, 0.0) + amt_usd)
                 merch_disp = f"{recip} ({purp})" if purp and purp.lower() != recip.lower() else recip
                 synth_tx = {
                     "id": tr["id"],
@@ -2871,6 +3144,7 @@ class ClearBudgetDesktopApp:
                     "paymentMethod": method.lower(),
                     "notes": f"{method} ({acct})",
                     "amount": amt,
+                    "currency": tr_cur,
                     "updatedAt": tr.get("updatedAt", 0),
                 }
                 enriched.append(
@@ -2886,6 +3160,8 @@ class ClearBudgetDesktopApp:
                         "category": cname.lower(),
                         "cat_disp": cname,
                         "amount": amt,
+                        "amt_sym": tr_sym,
+                        "amt_usd": amt_usd,
                         "receipt": "no",
                         "rcpt_disp": "—",
                     }
@@ -2894,7 +3170,7 @@ class ClearBudgetDesktopApp:
             scol = sort_state["col"]
             sdesc = bool(sort_state["desc"])
             if scol == "amount":
-                enriched.sort(key=lambda r: (r["amount"], r["date"]), reverse=sdesc)
+                enriched.sort(key=lambda r: (r["amt_usd"], r["date"]), reverse=sdesc)
             elif scol == "date":
                 enriched.sort(key=lambda r: (r["date"], int(r["tx"].get("updatedAt", 0))), reverse=sdesc)
             else:
@@ -2915,21 +3191,21 @@ class ClearBudgetDesktopApp:
                         r["chan_disp"],
                         r["acct_disp"],
                         r["cat_disp"],
-                        f"-{format_money(r['amount'], sym)}",
+                        f"-{format_money(r['amount'], r['amt_sym'])}",
                         r["rcpt_disp"],
                     ),
                 )
 
-            tot_all = round_money(sum(r["amount"] for r in enriched))
+            tot_all_usd = round_money(sum(r["amt_usd"] for r in enriched))
             summary_lbl.config(
                 text=(
-                    f"Entries: {len(enriched)}   ·   Total: {format_money(tot_all, sym)}   |   "
-                    f"Cash: {format_money(by_chan['Cash in Hand'], sym)}  ·  "
-                    f"CC: {format_money(by_chan['Credit Card'], sym)}  ·  "
-                    f"Debit: {format_money(by_chan['Debit'], sym)}  ·  "
-                    f"Bank: {format_money(by_chan['Bank'], sym)}  ·  "
-                    f"Brok: {format_money(by_chan['Brokerage'], sym)}  ·  "
-                    f"IRA: {format_money(by_chan['IRA'], sym)}"
+                    f"Entries: {len(enriched)}   ·   Total: {format_dual_eur_usd(tot_all_usd, 'USD', fx_all)}   |   "
+                    f"Cash: {format_money(by_chan['Cash in Hand'], '$')}  ·  "
+                    f"CC: {format_money(by_chan['Credit Card'], '$')}  ·  "
+                    f"Debit: {format_money(by_chan['Debit'], '$')}  ·  "
+                    f"Bank: {format_money(by_chan['Bank'], '$')}  ·  "
+                    f"Brok: {format_money(by_chan['Brokerage'], '$')}  ·  "
+                    f"IRA: {format_money(by_chan['IRA'], '$')}"
                 )
             )
 
@@ -3172,7 +3448,8 @@ class ClearBudgetDesktopApp:
             displayed_txs.clear()
             for t, kind_lbl, cat_nm, note_txt, amt in rows:
                 displayed_txs.append(t)
-                sign_amt = f"+{format_money(amt, sym)}" if kind_lbl == "Income" else f"-{format_money(amt, sym)}"
+                t_sym = symbol_from_currency_code(get_tx_currency(t, self.data))
+                sign_amt = f"+{format_money(amt, t_sym)}" if kind_lbl == "Income" else f"-{format_money(amt, t_sym)}"
                 tree.insert(
                     "",
                     "end",
@@ -3938,11 +4215,25 @@ class ClearBudgetDesktopApp:
         self._expense_type_drop = type_drop
         self._expense_subtype_drop = sub_type_drop
 
-        tk.Label(form, text=f"AMOUNT ({sym_clean}):", bg=SURFACE, fg=FG, font=self._font(0, bold=True)).grid(
+        init_charge_cur = get_tx_currency(src_obj, self.data) if src_obj else currency_code_from_symbol(sym_clean)
+        charge_cur_var = tk.StringVar(value="EUR (€)" if init_charge_cur == "EUR" else "USD ($)")
+        charge_cur_manual = {"set": bool(src_obj and src_obj.get("currency"))}
+
+        tk.Label(form, text="AMOUNT:", bg=SURFACE, fg=FG, font=self._font(0, bold=True)).grid(
             row=7, column=0, sticky="w", pady=5, padx=(0, 12)
         )
-        e_amt = self._entry(form, amt_var, width=28)
-        e_amt.grid(row=7, column=1, sticky="ew", pady=5)
+        amt_row = tk.Frame(form, bg=SURFACE)
+        amt_row.grid(row=7, column=1, sticky="ew", pady=5)
+        e_amt = self._entry(amt_row, amt_var, width=20)
+        e_amt.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        charge_cur_drop = self._dropdown(
+            amt_row,
+            charge_cur_var,
+            ["EUR (€)", "USD ($)"],
+            width=10,
+            on_select=lambda _v: charge_cur_manual.__setitem__("set", True),
+        )
+        charge_cur_drop.pack(side="left")
 
         def sync_method_fields(_chosen: str | None = None) -> None:
             meta = pm_entry_meta.get(pm_var.get().strip(), {"mode": "credit", "bankId": "", "cardId": ""})
@@ -3957,9 +4248,25 @@ class ClearBudgetDesktopApp:
                 chk_lbl.pack(side="left", padx=(0, 6))
                 chk_ent.pack(side="left")
 
+            # Only Cash in Hand and Debit charges default to EUR (in EUR vaults); everything else defaults to USD
+            if not charge_cur_manual["set"]:
+                cat_low = cat_var.get().strip().lower()
+                is_usd_cat = exp_mode_var.get() == "fixed" or any(
+                    k in cat_low for k in ("health insurance", "medicare", "medicaid", "mortgage", "rent")
+                )
+                if not is_usd_cat and mode in ("cash", "debit"):
+                    vcur = currency_code_from_symbol(sym_clean)
+                    charge_cur_var.set("EUR (€)" if vcur == "EUR" else "USD ($)")
+                elif pm_var.get().strip() or is_usd_cat:
+                    bid_m = meta.get("bankId", "")
+                    b_obj = bank_obj_by_id.get(bid_m) if bid_m else None
+                    acur = get_account_currency(b_obj, self.data) if b_obj else "USD"
+                    charge_cur_var.set("EUR (€)" if acur == "EUR" else "USD ($)")
+
         sync_method_ref["fn"] = sync_method_fields
         self._expense_pm_var = pm_var
         self._expense_pm_drop = pm_drop
+        self._expense_currency_var = charge_cur_var
         self._expense_sync_method = sync_method_fields
         sync_method_fields()
 
@@ -4268,10 +4575,13 @@ class ClearBudgetDesktopApp:
                         self._error("Invalid Day of Month", "Enter a repeat day between 1 and 31.", parent=win)
                         return
 
+            chosen_cur_code = "EUR" if "EUR" in charge_cur_var.get().upper() else "USD"
             payload = {
                 "date": d_str,
                 "merchant": payee,
                 "amount": amt,
+                "currency": chosen_cur_code,
+                "fxEurToUsd": get_eur_to_usd_rate(self.data),
                 "type": "expense",
                 "categoryId": cat_id,
                 "fixedSubType": chosen_sub,
@@ -4346,6 +4656,7 @@ class ClearBudgetDesktopApp:
                 cat_obj = cat_obj_by_label.get(chosen_cat_lbl)
                 if cat_obj is not None:
                     cat_obj["monthlyBudget"] = amt
+                    cat_obj["currency"] = chosen_cur_code
                     cat_obj["frequency"] = fx_freq_code
                     cat_obj["dueDay"] = fx_due_day
                     cat_obj["nextDueDate"] = fx_next_due
@@ -4837,6 +5148,8 @@ class ClearBudgetDesktopApp:
         init_freq_code = str(existing.get("frequency", "monthly")) if existing else "monthly"
         freq_v = tk.StringVar(value=FIXED_FREQUENCY_LABEL.get(init_freq_code, "Monthly"))
         amt_v = tk.StringVar(value=str(existing.get("monthlyBudget", 150.0)) if existing else "")
+        init_cat_cur = str(existing.get("currency") or "USD").strip().upper() if existing else "USD"
+        cat_cur_v = tk.StringVar(value="EUR (€)" if init_cat_cur == "EUR" else "USD ($)")
         init_due_txt = ""
         if existing:
             if existing.get("nextDueDate"):
@@ -4875,11 +5188,14 @@ class ClearBudgetDesktopApp:
             body, freq_v, [lbl for _, lbl in FIXED_FREQUENCIES], width=28
         ).grid(row=1, column=1, sticky="ew", pady=5)
 
-        tk.Label(body, text=f"Amount per Payment ({self._sym().strip()}):", bg=SURFACE, fg=MUTED, font=self._font(-1)).grid(
+        tk.Label(body, text="Amount per Payment:", bg=SURFACE, fg=MUTED, font=self._font(-1)).grid(
             row=2, column=0, sticky="w", pady=5, padx=(0, 10)
         )
-        e_amt = self._entry(body, amt_v, width=28)
-        e_amt.grid(row=2, column=1, sticky="ew", pady=5)
+        amt_cur_row = tk.Frame(body, bg=SURFACE)
+        amt_cur_row.grid(row=2, column=1, sticky="ew", pady=5)
+        e_amt = self._entry(amt_cur_row, amt_v, width=18)
+        e_amt.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        self._dropdown(amt_cur_row, cat_cur_v, ["USD ($)", "EUR (€)"], width=10).pack(side="left")
 
         tk.Label(body, text="Due Day (1–31) or Date (YYYY-MM-DD):", bg=SURFACE, fg=MUTED, font=self._font(-1)).grid(
             row=3, column=0, sticky="w", pady=5, padx=(0, 10)
@@ -5013,10 +5329,12 @@ class ClearBudgetDesktopApp:
 
             now = now_ms()
             dev_id = self.data["settings"]["deviceId"]
+            chosen_cat_cur = "EUR" if "EUR" in cat_cur_v.get().upper() else "USD"
             fields_update = {
                 "name": cname,
                 "frequency": freq_code,
                 "monthlyBudget": cap,
+                "currency": chosen_cat_cur,
                 "dueDay": due_day,
                 "nextDueDate": next_due_date,
                 "rollover": bool(roll_v.get()),
@@ -5037,7 +5355,8 @@ class ClearBudgetDesktopApp:
 
             win.destroy()
             tag = f" ({freq_v.get()})" if is_fixed else ""
-            self.persist(f"Saved '{cname}{tag}' ({format_money(cap, self._sym())}).")
+            csym = symbol_from_currency_code(chosen_cat_cur)
+            self.persist(f"Saved '{cname}{tag}' ({format_money(cap, csym)}).")
             if callable(on_saved):
                 on_saved()
 
@@ -5120,6 +5439,7 @@ class ClearBudgetDesktopApp:
             )
             for row in rows:
                 cat = row["category"]
+                cat_sym = symbol_from_currency_code(str(cat.get("currency") or "USD"))
                 is_fixed = bool(cat.get("isFixedCost", False))
                 disp_name = f"{cat['name']} (Fixed Cost)" if is_fixed else cat["name"]
                 freq_lbl = FIXED_FREQUENCY_LABEL.get(str(cat.get("frequency") or "monthly"), "Monthly")
@@ -5128,7 +5448,7 @@ class ClearBudgetDesktopApp:
                 fkind = str(cat.get("fixedKind", "bill"))
                 if is_fixed and fkind == "loan":
                     details = (
-                        f"Loan ({freq_lbl}) · Bal {format_money(cat.get('remainingBalance', 0), sym)} · "
+                        f"Loan ({freq_lbl}) · Bal {format_money(cat.get('remainingBalance', 0), cat_sym)} · "
                         f"{float(cat.get('interestRate', 0)):.2f}% · "
                         f"{int(cat.get('remainingPayments', 0))}/{int(cat.get('termMonths', 0))} left"
                     )
@@ -5146,10 +5466,10 @@ class ClearBudgetDesktopApp:
                     values=(
                         disp_name,
                         due_txt,
-                        format_money(cat["monthlyBudget"], sym),
+                        format_money(cat["monthlyBudget"], cat_sym),
                         details,
-                        format_money(row["spent"], sym),
-                        format_money(row["remaining"], sym),
+                        format_money(row["spent"], cat_sym),
+                        format_money(row["remaining"], cat_sym),
                         pct,
                     ),
                 )
@@ -5759,13 +6079,13 @@ class ClearBudgetDesktopApp:
         vsb.pack(side="right", fill="y")
 
         def refresh_inc() -> None:
-            sym = self._sym()
             bank_map = {b["id"]: format_account_label(b) for b in self.data.get("banks", [])}
 
             fi_tree.delete(*fi_tree.get_children())
             fi_sum = compute_fixed_income_summary(self.data)
             for row in fi_sum["rows"]:
                 fi = row["fixedIncome"]
+                fi_sym = symbol_from_currency_code(str(fi.get("currency") or "USD"))
                 flbl = FIXED_FREQUENCY_LABEL.get(str(fi.get("frequency") or "monthly"), "Monthly")
                 sched_txt = str(fi.get("nextDueDate") or (f"Day {fi['dueDay']}" if fi.get("dueDay") else "Auto"))
                 fi_tree.insert(
@@ -5778,18 +6098,19 @@ class ClearBudgetDesktopApp:
                         flbl,
                         sched_txt,
                         bank_map.get(fi.get("bankId") or "", "Cash / Unassigned"),
-                        f"+{format_money(fi.get('amount', 0.0), sym)}",
-                        f"+{format_money(row['monthlyEquivalent'], sym)}/mo",
+                        f"+{format_money(fi.get('amount', 0.0), fi_sym)}",
+                        f"+{format_money(row['monthlyEquivalent'], fi_sym)}/mo",
                     ),
                 )
             fi_tot_lbl.config(
-                text=f"Total Monthly Fixed Income: +{format_money(fi_sum['monthlyFixedIncome'], sym)}/mo  ·  Pending This Month: +{format_money(fi_sum['remainingFixedThisMonth'], sym)}"
+                text=f"Total Monthly Fixed Income: +{format_money(fi_sum['monthlyFixedIncome'], '$')}/mo  ·  Pending This Month: +{format_money(fi_sum['remainingFixedThisMonth'], '$')}"
             )
 
             tree.delete(*tree.get_children())
             incs = [t for t in self.data["transactions"] if not t.get("deletedAt") and t.get("type") == "income"]
             incs.sort(key=lambda t: (t.get("date", ""), t.get("updatedAt", 0)), reverse=True)
             for tx in incs:
+                tx_sym = symbol_from_currency_code(get_tx_currency(tx, self.data))
                 tree.insert(
                     "",
                     "end",
@@ -5799,7 +6120,7 @@ class ClearBudgetDesktopApp:
                         tx.get("merchant", ""),
                         tx.get("incomeKind") or tx.get("note") or "Income",
                         bank_map.get(tx.get("bankId") or "", "Cash / Unassigned"),
-                        f"+{format_money(tx.get('amount', 0.0), sym)}",
+                        f"+{format_money(tx.get('amount', 0.0), tx_sym)}",
                     ),
                 )
 
@@ -6168,12 +6489,15 @@ class ClearBudgetDesktopApp:
 
         def refresh_trs() -> None:
             tree.delete(*tree.get_children())
-            sym = self._sym()
+            bank_by_id = {b["id"]: b for b in self.data.get("banks", [])}
             id_to_lbl = {b["id"]: format_account_label(b) for b in self.data.get("banks", [])}
             id_to_lbl.update({c["id"]: format_card_label(c) for c in self.data.get("creditCards", [])})
             trs = [t for t in self.data.get("transfers", []) if not t.get("deletedAt")]
             trs.sort(key=lambda t: (t.get("date", ""), t.get("updatedAt", 0)), reverse=True)
             for tr in trs:
+                from_b = bank_by_id.get(tr.get("fromAccountId", ""))
+                tr_cur = str(tr.get("currency") or "").strip().upper() or (get_account_currency(from_b, self.data) if from_b else "USD")
+                tr_sym = symbol_from_currency_code(tr_cur)
                 to_tid = tr.get("toAccountId", "")
                 if to_tid:
                     to_txt = id_to_lbl.get(to_tid, "Account")
@@ -6198,7 +6522,7 @@ class ClearBudgetDesktopApp:
                         tr.get("date", ""),
                         id_to_lbl.get(tr.get("fromAccountId", ""), "Account"),
                         to_txt,
-                        format_money(tr.get("amount", 0.0), sym),
+                        format_money(tr.get("amount", 0.0), tr_sym),
                         " · ".join(meta_parts),
                     ),
                 )
@@ -6659,7 +6983,7 @@ class ClearBudgetDesktopApp:
         vsb.pack(side="right", fill="y")
 
         def refresh_cards() -> None:
-            sym = self._sym()
+            sym = "$"
             self.statement_folders = get_statement_folders(self.vault_dir, self.data.get("settings"))
             card_folder_lbl.config(text=f"Default Statements Folder: {self.statement_folders['card']}")
             cards = sorted(
@@ -6870,7 +7194,11 @@ class ClearBudgetDesktopApp:
             self.statement_folders = get_statement_folders(self.vault_dir, self.data.get("settings"))
             bank_folder_lbl.config(text=f"Default Statements Folder: {self.statement_folders['bank']}")
             banks = sorted(
-                [b for b in self.data.get("banks", []) if not b.get("deletedAt")],
+                [
+                    b
+                    for b in self.data.get("banks", [])
+                    if not b.get("deletedAt") and str(b.get("accountType", "")).strip().lower() != "cash in hand"
+                ],
                 key=lambda b: format_account_label(b).lower(),
             )
             names = ["All Accounts"] + [format_account_label(b) for b in banks]
@@ -6889,7 +7217,14 @@ class ClearBudgetDesktopApp:
             chosen = self.selected_bank_var.get().strip()
             if chosen == "All Accounts":
                 bank_ids = set(bank_map.keys())
-                txs = [t for t in self.data["transactions"] if not t.get("deletedAt") and not t.get("creditCardId") and t.get("bankId") in bank_ids]
+                txs = [
+                    t
+                    for t in self.data["transactions"]
+                    if not t.get("deletedAt")
+                    and not t.get("creditCardId")
+                    and t.get("bankId") in bank_ids
+                    and str(t.get("paymentMethod") or "").strip().lower() != "cash"
+                ]
                 for tr in self.data.get("transfers", []):
                     if tr.get("deletedAt"):
                         continue
@@ -6909,13 +7244,18 @@ class ClearBudgetDesktopApp:
                             "amount": float(tr.get("amount", 0.0)),
                             "updatedAt": tr.get("updatedAt", 0),
                         })
+                deb_part = (
+                    f"   ·   Debit: {format_money(acct_bal['debitTotal'], '$')}"
+                    if abs(float(acct_bal.get("debitTotal", 0.0))) >= 0.005
+                    else ""
+                )
                 info_lbl.config(
                     text=(
-                        f"All Accounts ({len(banks)})   ·   Checking: {format_money(acct_bal['checkingTotal'], sym)}   ·   "
-                        f"Debit: {format_money(acct_bal['debitTotal'], sym)}   ·   "
-                        f"Savings: {format_money(acct_bal['savingsTotal'], sym)}   ·   "
-                        f"Brokerage: {format_money(acct_bal['brokerageTotal'], sym)}   ·   "
-                        f"CDs: {format_money(acct_bal['cdTotal'], sym)}   ·   Entries: {len(txs)}"
+                        f"All Accounts ({len(banks)})   ·   Checking: {format_money(acct_bal['checkingTotal'], '$')}"
+                        f"{deb_part}   ·   "
+                        f"Savings: {format_money(acct_bal['savingsTotal'], '$')}   ·   "
+                        f"Brokerage: {format_money(acct_bal['brokerageTotal'], '$')}   ·   "
+                        f"CDs: {format_money(acct_bal['cdTotal'], '$')}   ·   Entries: {len(txs)}"
                     )
                 )
                 contact_lbl.config(text="Select an individual account above to view its estimated balance, transfers, and contact details.")
@@ -7175,6 +7515,10 @@ class ClearBudgetDesktopApp:
         def cat_label_for(tx: dict[str, Any]) -> str:
             if is_card_view and tx.get("type") == "card_payment":
                 return "Card Payment"
+            if tx.get("type") == "income":
+                ik = str(tx.get("incomeKind") or "").strip()
+                if ik:
+                    return ik
             return cat_map.get(tx.get("categoryId", ""), "Misc / General")
 
         rows_data: list[dict[str, Any]] = []
@@ -7183,6 +7527,7 @@ class ClearBudgetDesktopApp:
             raw_amt = float(tx.get("amount", 0.0))
             signed_amt = raw_amt if is_pos else -raw_amt
             sign = "+" if is_pos else "-"
+            tx_sym = "$" if is_card_view else symbol_from_currency_code(get_tx_currency(tx, self.data))
             acct_lbl = acct_name_map.get(tx.get(acct_key, ""), default_acct_label)
             cat_lbl = cat_label_for(tx)
             interim_tag = " [Interim]" if tx.get("verificationStatus") == "interim" else ""
@@ -7197,7 +7542,7 @@ class ClearBudgetDesktopApp:
                     "category": cat_lbl.lower(),
                     "cat_lbl": cat_lbl,
                     "amount": signed_amt,
-                    "amt_disp": f"{sign}{format_money(raw_amt, sym)}",
+                    "amt_disp": f"{sign}{format_money(raw_amt, tx_sym)}",
                     "updatedAt": int(tx.get("updatedAt", 0)),
                 }
             )
@@ -7689,7 +8034,7 @@ class ClearBudgetDesktopApp:
         win, outer = self._create_themed_dialog(
             "Edit Account" if existing else "Add Account (Cash in Hand, Checking, Savings, Debit, Brokerage, CD, IRA, 401K)",
             540,
-            495,
+            535,
             parent=parent,
         )
         body = tk.Frame(outer, bg=SURFACE)
@@ -7697,6 +8042,8 @@ class ClearBudgetDesktopApp:
         body.columnconfigure(1, weight=1)
 
         atype_v = tk.StringVar(value=str(existing.get("accountType", "Checking")) if existing else "Checking")
+        init_acct_cur = get_account_currency(existing, self.data) if existing else "USD"
+        acct_cur_v = tk.StringVar(value="EUR (€)" if init_acct_cur == "EUR" else "USD ($)")
         name_v = tk.StringVar(value=existing.get("name", "") if existing else "")
         last4_v = tk.StringVar(value=str(existing.get("last4", "")) if existing else "")
         bal_v = tk.StringVar(value=f"{float(existing.get('anchorBalance', 0.0)):.2f}" if existing else "0.00")
@@ -7709,10 +8056,13 @@ class ClearBudgetDesktopApp:
         tk.Label(body, text="Account Type:", bg=SURFACE, fg=MUTED, font=self._font(-1)).grid(row=0, column=0, sticky="w", pady=4, padx=(0, 10))
         self._dropdown(body, atype_v, list(ACCOUNT_TYPES), width=28).grid(row=0, column=1, sticky="ew", pady=4)
 
+        tk.Label(body, text="Account Currency:", bg=SURFACE, fg=MUTED, font=self._font(-1)).grid(row=1, column=0, sticky="w", pady=4, padx=(0, 10))
+        self._dropdown(body, acct_cur_v, ["USD ($)", "EUR (€)"], width=28).grid(row=1, column=1, sticky="ew", pady=4)
+
         specs = [
             ("Institution / Account Name:", name_v),
             ("Last 4 Digits (XXXX):", last4_v),
-            (f"Starting Balance ({self._sym().strip()}):", bal_v),
+            ("Starting Balance (in acct currency):", bal_v),
             ("Balance As-Of Date (YYYY-MM-DD, opt):", bdate_v),
             ("Address:", addr_v),
             ("Phone:", phone_v),
@@ -7720,7 +8070,7 @@ class ClearBudgetDesktopApp:
             ("Website (Online Banking):", web_v),
         ]
         entries: list[RoundedEntry] = []
-        for idx, (lbl, var) in enumerate(specs, start=1):
+        for idx, (lbl, var) in enumerate(specs, start=2):
             tk.Label(body, text=lbl, bg=SURFACE, fg=MUTED, font=self._font(-1)).grid(row=idx, column=0, sticky="w", pady=4, padx=(0, 10))
             ent = self._entry(body, var, width=28)
             ent.grid(row=idx, column=1, sticky="ew", pady=4)
@@ -7742,6 +8092,7 @@ class ClearBudgetDesktopApp:
             now = now_ms()
             payload = {
                 "accountType": atype_v.get().strip() or "Checking",
+                "currency": "EUR" if "EUR" in acct_cur_v.get().upper() else "USD",
                 "name": bname,
                 "last4": last4,
                 "anchorBalance": abal,
@@ -7771,7 +8122,7 @@ class ClearBudgetDesktopApp:
         for ent in entries:
             ent.bind_entry("<Return>", save_bank)
         btns = tk.Frame(body, bg=SURFACE)
-        btns.grid(row=len(specs) + 1, column=0, columnspan=2, sticky="ew", pady=(12, 0))
+        btns.grid(row=len(specs) + 2, column=0, columnspan=2, sticky="ew", pady=(12, 0))
         self._btn(btns, "Cancel", win.destroy, small=True).pack(side="left")
         self._btn(btns, "Save Account", save_bank, primary=True, small=True).pack(side="right")
         entries[0].focus_set()
@@ -8275,11 +8626,21 @@ class ClearBudgetDesktopApp:
                 return
             target_label = format_card_label(target)
         elif dk == "debit":
-            candidates = [b for b in all_banks if str(b.get("accountType", "")).strip().lower() == "debit"]
+            candidates = [
+                b
+                for b in all_banks
+                if str(b.get("accountType", "")).strip().lower() in ("debit", "brokerage cash", "brokerage")
+            ]
+            candidates.sort(
+                key=lambda b: (
+                    0 if str(b.get("accountType", "")).strip().lower() == "debit" else 1,
+                    format_account_label(b).lower(),
+                )
+            )
             if not candidates:
                 self._info(
                     "No Debit Account",
-                    "No Debit account found. Add one with Account Type 'Debit' in Settings → Accounts & Cards (or + Add Account).",
+                    "No Debit or Brokerage Cash account found. Add one in Settings → Accounts & Cards (or + Add Account).",
                     parent=parent,
                 )
                 return
@@ -8344,6 +8705,7 @@ class ClearBudgetDesktopApp:
                 tx["creditCardId"] = target_id
                 if tx.get("type") == "expense":
                     tx["paymentMethod"] = "credit"
+                    tx["paymentLabel"] = f"Paid Credit Card — {target_label}"
             elif dk == "cash":
                 tx["creditCardId"] = ""
                 tx["bankId"] = target_id
@@ -8351,23 +8713,44 @@ class ClearBudgetDesktopApp:
                     tx["type"] = "income"
                 tx["paymentMethod"] = "cash"
                 tx["paymentLabel"] = "Cash in Hand" if tx.get("type") == "income" else "Paid Cash in Hand"
-            else:
+            elif dk == "debit":
                 tx["creditCardId"] = ""
                 tx["bankId"] = target_id
                 if tx.get("type") == "card_payment":
                     tx["type"] = "income"
-                if dk == "debit" or tx.get("paymentMethod") == "credit":
-                    tx["paymentMethod"] = "debit"
+                tx["paymentMethod"] = "debit"
+                tx["paymentLabel"] = f"Paid Debit — {target_label}"
+            elif dk == "brokerage":
+                tx["creditCardId"] = ""
+                tx["bankId"] = target_id
+                if tx.get("type") == "card_payment":
+                    tx["type"] = "income"
+                tx["paymentMethod"] = "brokerage"
+                tx["paymentLabel"] = f"Paid Brokerage — {target_label}"
+            else:  # "bank"
+                tx["creditCardId"] = ""
+                tx["bankId"] = target_id
+                if tx.get("type") == "card_payment":
+                    tx["type"] = "income"
+                if str(tx.get("paymentMethod") or "").strip().lower() in ("", "cash", "credit", "brokerage"):
+                    tx["paymentMethod"] = "check"
+                tx["paymentLabel"] = f"Paid Bank / Check — {target_label}"
             tx["updatedAt"] = ts
 
         sel = tree.selection()
         now = now_ms()
         if sel:
             for t in self.data["transactions"]:
-                if t["id"] == sel[0]:
+                if t["id"] == sel[0] and not t.get("deletedAt"):
                     _apply_move(t, now)
                     self.persist(f"Moved '{t['merchant']}' to '{target_label}'.")
                     return
+            if any(tr["id"] == sel[0] and not tr.get("deletedAt") for tr in self.data.get("transfers", [])):
+                self._info(
+                    "Transfer Entry Selected",
+                    "Account transfers cannot be moved with this button — use Log Transfers → View Transfers... to edit or delete a transfer.",
+                    parent=parent,
+                )
             return
 
         # No single row selected -> confirm bulk move for current view scope
@@ -8395,7 +8778,9 @@ class ClearBudgetDesktopApp:
             scope = format_account_label(chosen_bank) if chosen_bank else "ALL Accounts"
             if not self._ask_yesno("Move All Entries", f"Move ALL entries under {scope} to '{target_label}'?", parent=parent):
                 return
-            bank_ids = {b["id"] for b in all_banks}
+            bank_ids = {
+                b["id"] for b in all_banks if str(b.get("accountType", "")).strip().lower() != "cash in hand"
+            }
             moved = 0
             for t in self.data["transactions"]:
                 if t.get("deletedAt") or t.get("creditCardId"):
