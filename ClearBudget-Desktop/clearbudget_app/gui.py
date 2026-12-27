@@ -40,6 +40,8 @@ from .engine import (
     compute_category_budgets,
     compute_credit_card_summary,
     compute_fixed_costs_summary,
+    compute_net_worth,
+    compute_period_comparison,
     compute_fixed_income_summary,
     convert_currency,
     count_unsynced_changes,
@@ -53,6 +55,7 @@ from .engine import (
     detect_installed_browsers,
     encrypt_sync_pack,
     export_budget_pnl_csv,
+    export_period_comparison_csv,
     export_transactions_csv,
     format_account_label,
     format_card_label,
@@ -61,6 +64,7 @@ from .engine import (
     generate_id,
     get_account_currency,
     get_budget_row_transactions,
+    get_category_account_codes,
     get_default_vault_dir,
     get_eur_to_usd_rate,
     get_profile_vault_path,
@@ -68,6 +72,7 @@ from .engine import (
     get_tx_currency,
     get_upcoming_expenses,
     get_upcoming_fixed_incomes,
+    inspect_csv_headers,
     launch_url_in_preferred_browser,
     load_profiles,
     load_vault,
@@ -444,6 +449,14 @@ class ClearBudgetDesktopApp:
                 "• Lists every individual transaction (or external Wire/SWIFT transfer) that sums into the selected Budget Sheet row.\n\n"
                 "• Double-click any row (or click 'Edit Entry') to modify amount, currency, payment method, date, or payee.\n\n"
                 "• Use '+ Add Entry', 'Recategorize', 'View Receipt', or 'Delete Entry' — the Budget Sheet recalculates immediately."
+            )
+        if "compare" in t or "prior year" in t:
+            return (
+                "Compare vs Prior 2 Years — Instructions",
+                "• Switch between MO / MO (e.g. Jan 2027 vs Jan 2026 vs Jan 2025), QT / QT (Q1–Q4), and YR / YR.\n\n"
+                "• Use the < and > buttons to step forward or backward through any month, quarter, or year.\n\n"
+                "• Green deltas mean favorable changes (higher income or lower spending vs last year); red means unfavorable.\n\n"
+                "• Click 'Download Comparison CSV' to save any multi-year comparison report."
             )
         if "budget" in t:
             return (
@@ -1778,6 +1791,190 @@ class ClearBudgetDesktopApp:
         self._edit_ira_cash = edit_ira_cash
         self._edit_ira_stocks = edit_ira_stocks
 
+        # Net Worth Banner (Liquid + Investments + Other Assets - CC Debt - Other Liabilities)
+        def open_other_assets_liabilities_dialog() -> None:
+            dlg, d_out = self._create_themed_dialog("Net Worth — Other Assets & Liabilities", 740, 520, modal=True)
+            db = tk.Frame(d_out, bg=SURFACE)
+            db.pack(fill="both", expand=True, padx=14, pady=12)
+
+            tk.Label(
+                db,
+                text="Add non-bank Assets (vehicles, real estate, valuables) or Other Debts (loans, mortgages) included in Net Worth.",
+                bg=SURFACE,
+                fg=MUTED,
+                font=self._font(-1),
+                anchor="w",
+            ).pack(fill="x", pady=(0, 8))
+
+            cols = ("kind", "name", "value", "note")
+            nw_tree = ttk.Treeview(db, columns=cols, show="headings", height=11)
+            nw_tree.heading("kind", text="Type")
+            nw_tree.heading("name", text="Description")
+            nw_tree.heading("value", text="Value ($ / €)")
+            nw_tree.heading("note", text="Notes")
+            nw_tree.column("kind", width=95, anchor="w")
+            nw_tree.column("name", width=240, anchor="w")
+            nw_tree.column("value", width=185, anchor="e")
+            nw_tree.column("note", width=170, anchor="w")
+            nw_tree.pack(fill="both", expand=True, pady=(0, 8))
+
+            nw_tot_lbl = tk.Label(db, text="", bg=SURFACE, fg=ACCENT, font=self._font(0, bold=True), anchor="w")
+            nw_tot_lbl.pack(fill="x", pady=(0, 8))
+
+            def refresh_nw_tree() -> None:
+                nw_tree.delete(*nw_tree.get_children())
+                fx_now = get_eur_to_usd_rate(self.data)
+                s = self.data["settings"]
+                a_list = [a for a in (s.get("otherAssets") or []) if not a.get("deletedAt")]
+                l_list = [l for l in (s.get("otherLiabilities") or []) if not l.get("deletedAt")]
+                for a in a_list:
+                    cur = str(a.get("currency") or "USD")
+                    val = float(a.get("value", 0.0) or 0.0)
+                    nw_tree.insert("", "end", iid=f"asset::{a['id']}", values=("Asset (+)", a.get("name", ""), format_dual_eur_usd(val, cur, fx_now), a.get("note", "")))
+                for l in l_list:
+                    cur = str(l.get("currency") or "USD")
+                    val = float(l.get("value", 0.0) or 0.0)
+                    nw_tree.insert("", "end", iid=f"liab::{l['id']}", values=("Debt (−)", l.get("name", ""), f"-{format_dual_eur_usd(val, cur, fx_now)}", l.get("note", "")))
+                nw_now = compute_net_worth(self.data)
+                nw_tot_lbl.config(
+                    text=(
+                        f"Other Assets: {format_dual_eur_usd(nw_now['otherAssetsUsd'], 'USD', fx_now)}   ·   "
+                        f"Other Debts: {format_dual_eur_usd(nw_now['otherLiabilitiesUsd'], 'USD', fx_now)}   ·   "
+                        f"Total Net Worth: {format_dual_eur_usd(nw_now['netWorthUsd'], 'USD', fx_now)}"
+                    )
+                )
+
+            def add_or_edit_item(default_kind: str = "asset", edit_iid: str = "") -> None:
+                s = self.data["settings"]
+                s.setdefault("otherAssets", [])
+                s.setdefault("otherLiabilities", [])
+                existing_obj: dict[str, Any] | None = None
+                kind_key = default_kind
+                if edit_iid:
+                    kind_key, oid = edit_iid.split("::", 1)
+                    src_list = s["otherAssets"] if kind_key == "asset" else s["otherLiabilities"]
+                    existing_obj = next((x for x in src_list if x.get("id") == oid), None)
+
+                ed, e_out = self._create_themed_dialog(
+                    "Edit Item" if existing_obj else ("Add Other Asset" if kind_key == "asset" else "Add Other Liability / Debt"),
+                    480,
+                    310,
+                    modal=True,
+                )
+                eb = tk.Frame(e_out, bg=SURFACE)
+                eb.pack(fill="both", expand=True, padx=14, pady=12)
+
+                tk.Label(eb, text="TYPE:", bg=SURFACE, fg=FG, font=self._font(-1, bold=True)).grid(row=0, column=0, sticky="w", pady=4)
+                k_dd = self._dropdown(eb, ["Asset (+)", "Liability / Debt (−)"], width=26)
+                k_dd.set("Asset (+)" if kind_key == "asset" else "Liability / Debt (−)")
+                k_dd.grid(row=0, column=1, sticky="ew", padx=(8, 0), pady=4)
+
+                tk.Label(eb, text="NAME:", bg=SURFACE, fg=FG, font=self._font(-1, bold=True)).grid(row=1, column=0, sticky="w", pady=4)
+                n_ent = self._entry(eb, width=30)
+                if existing_obj:
+                    n_ent.insert(0, str(existing_obj.get("name", "")))
+                n_ent.grid(row=1, column=1, sticky="ew", padx=(8, 0), pady=4)
+
+                tk.Label(eb, text="VALUE:", bg=SURFACE, fg=FG, font=self._font(-1, bold=True)).grid(row=2, column=0, sticky="w", pady=4)
+                v_row = tk.Frame(eb, bg=SURFACE)
+                v_row.grid(row=2, column=1, sticky="ew", padx=(8, 0), pady=4)
+                v_ent = self._entry(v_row, width=16)
+                if existing_obj:
+                    v_ent.insert(0, f"{float(existing_obj.get('value', 0.0)):.2f}")
+                v_ent.pack(side="left", fill="x", expand=True)
+                c_dd = self._dropdown(v_row, ["USD ($)", "EUR (€)"], width=10)
+                c_dd.set("EUR (€)" if (existing_obj and existing_obj.get("currency") == "EUR") else "USD ($)")
+                c_dd.pack(side="left", padx=(6, 0))
+
+                tk.Label(eb, text="NOTE:", bg=SURFACE, fg=FG, font=self._font(-1, bold=True)).grid(row=3, column=0, sticky="w", pady=4)
+                nt_ent = self._entry(eb, width=30)
+                if existing_obj:
+                    nt_ent.insert(0, str(existing_obj.get("note", "")))
+                nt_ent.grid(row=3, column=1, sticky="ew", padx=(8, 0), pady=4)
+                eb.columnconfigure(1, weight=1)
+
+                def save_item() -> None:
+                    nm = n_ent.get().strip()
+                    if not nm:
+                        self._error("Missing Name", "Please enter a name (e.g. 2018 Toyota RAV4).", parent=ed)
+                        return
+                    try:
+                        val = round_money(max(0.0, float(v_ent.get().strip().replace(",", "").replace("$", "").replace("€", "") or "0")))
+                    except ValueError:
+                        self._error("Invalid Value", "Please enter a valid number.", parent=ed)
+                        return
+                    cur = "EUR" if "EUR" in c_dd.get() else "USD"
+                    new_kind = "asset" if "Asset" in k_dd.get() else "liab"
+                    note = nt_ent.get().strip()
+                    now = now_ms()
+                    if existing_obj is not None:
+                        if new_kind != kind_key:
+                            old_list = s["otherAssets"] if kind_key == "asset" else s["otherLiabilities"]
+                            new_list = s["otherAssets"] if new_kind == "asset" else s["otherLiabilities"]
+                            if existing_obj in old_list:
+                                old_list.remove(existing_obj)
+                            new_list.append(existing_obj)
+                        existing_obj["name"] = nm
+                        existing_obj["value"] = val
+                        existing_obj["currency"] = cur
+                        existing_obj["note"] = note
+                        existing_obj["updatedAt"] = now
+                    else:
+                        target_list = s["otherAssets"] if new_kind == "asset" else s["otherLiabilities"]
+                        target_list.append(
+                            {"id": generate_id("nw"), "name": nm, "value": val, "currency": cur, "note": note, "updatedAt": now}
+                        )
+                    self.persist(f"Saved Net Worth item: {nm}")
+                    ed.destroy()
+                    refresh_nw_tree()
+
+                bf = tk.Frame(eb, bg=SURFACE)
+                bf.grid(row=4, column=0, columnspan=2, sticky="e", pady=(14, 0))
+                self._btn(bf, "Save", save_item, primary=True, small=True).pack(side="left", padx=(0, 6))
+                self._btn(bf, "Cancel", ed.destroy, small=True).pack(side="left")
+
+            def edit_selected() -> None:
+                sel = nw_tree.selection()
+                if not sel:
+                    self._info("Select Item", "Select an item to edit.", parent=dlg)
+                    return
+                add_or_edit_item(edit_iid=sel[0])
+
+            def delete_selected() -> None:
+                sel = nw_tree.selection()
+                if not sel:
+                    self._info("Select Item", "Select an item to delete.", parent=dlg)
+                    return
+                kind_key, oid = sel[0].split("::", 1)
+                s = self.data["settings"]
+                src_list = s.get("otherAssets" if kind_key == "asset" else "otherLiabilities") or []
+                obj = next((x for x in src_list if x.get("id") == oid), None)
+                if obj and self._ask_yesno("Delete Item", f"Delete '{obj.get('name', '')}' from Net Worth?", parent=dlg):
+                    obj["deletedAt"] = now_ms()
+                    self.persist(f"Deleted Net Worth item: {obj.get('name', '')}")
+                    refresh_nw_tree()
+
+            nw_tree.bind("<Double-1>", lambda _e: edit_selected())
+            brow = tk.Frame(db, bg=SURFACE)
+            brow.pack(fill="x")
+            self._btn(brow, "+ Add Asset", lambda: add_or_edit_item("asset"), primary=True, small=True).pack(side="left", padx=(0, 6))
+            self._btn(brow, "+ Add Debt", lambda: add_or_edit_item("liab"), small=True).pack(side="left", padx=(0, 6))
+            self._btn(brow, "Edit", edit_selected, small=True).pack(side="left", padx=(0, 6))
+            self._btn(brow, "Delete", delete_selected, danger=True, small=True).pack(side="left")
+            self._btn(brow, "Close", dlg.destroy, small=True).pack(side="right")
+            refresh_nw_tree()
+
+        nw_wrap = self._card(body, bg=BG, border_color=ACCENT, parent_bg=SURFACE)
+        nw_wrap.pack(fill="x", pady=(0, 8))
+        nw_strip = nw_wrap.body
+        nw_left = tk.Frame(nw_strip, bg=BG)
+        nw_left.pack(side="left", fill="x", expand=True, padx=6, pady=2)
+        nw_main_lbl = tk.Label(nw_left, text="NET WORTH: $0.00 (€0.00)", bg=BG, fg=ACCENT, font=self._font(1, bold=True), anchor="w")
+        nw_main_lbl.pack(fill="x")
+        nw_sub_lbl = tk.Label(nw_left, text="", bg=BG, fg=MUTED, font=self._font(-2), anchor="w")
+        nw_sub_lbl.pack(fill="x", pady=(1, 0))
+        self._btn(nw_strip, "Other Assets / Debts...", open_other_assets_liabilities_dialog, small=True).pack(side="right", padx=(6, 4))
+
         # Cash-Flow, Projections & Interim Strip
         strip_wrap = self._card(body, bg=BG, border_color=CTRL_BORDER, parent_bg=SURFACE)
         strip_wrap.pack(fill="x", pady=(0, 10))
@@ -1995,6 +2192,23 @@ class ClearBudgetDesktopApp:
             else:
                 cc_sub.config(text=f"EUR: {format_money(cc_debt_eur, '€')}\nNo Credit Cards added yet")
 
+            nw = compute_net_worth(self.data)
+            nw_main_lbl.config(
+                text=f"NET WORTH: {format_dual_eur_usd(nw['netWorthUsd'], 'USD', fx)}",
+                fg=ACCENT if nw["netWorthUsd"] >= 0 else DANGER,
+            )
+            oa_part = f" + Other Assets {format_dual_eur_usd(nw['otherAssetsUsd'], 'USD', fx)}" if nw["otherAssetsUsd"] > 0 else ""
+            ol_part = f" + Other Debts {format_dual_eur_usd(nw['otherLiabilitiesUsd'], 'USD', fx)}" if nw["otherLiabilitiesUsd"] > 0 else ""
+            nw_sub_lbl.config(
+                text=(
+                    f"Total Assets: {format_dual_eur_usd(nw['totalAssetsUsd'], 'USD', fx)} "
+                    f"(Cash & Bank {format_dual_eur_usd(nw['liquidAssetsUsd'], 'USD', fx)} "
+                    f"+ Stocks {format_dual_eur_usd(nw['investmentAssetsUsd'], 'USD', fx)}{oa_part})   −   "
+                    f"Liabilities: {format_dual_eur_usd(nw['totalLiabilitiesUsd'], 'USD', fx)} "
+                    f"(CC Debt {format_dual_eur_usd(nw['ccDebtUsd'], 'USD', fx)}{ol_part})"
+                )
+            )
+
             interims = [t for t in active_txs if t.get("verificationStatus") == "interim"]
             m_safe = summary["monthlySafeToSpend"]
             rem_fi = summary.get("remainingFixedIncome", 0.0)
@@ -2192,11 +2406,11 @@ class ClearBudgetDesktopApp:
         tree = ttk.Treeview(s_box, columns=cols, show="headings", selectmode="browse")
         self.budget_sheet_tree = tree
         for cid, lbl, w in [
-            ("category", "Category", 125),
-            ("item", "Item (Double-click to set Projected budget)", 380),
-            ("projected", "Projected", 145),
-            ("actual", "Actual", 145),
-            ("over_under", "Over/Under", 160),
+            ("category", "Code / Group", 150),
+            ("item", "Category / Item (Double-click to inspect/edit)", 385),
+            ("projected", "Projected", 140),
+            ("actual", "Actual", 140),
+            ("over_under", "Over/Under", 155),
         ]:
             tree.heading(cid, text=lbl)
             tree.column(cid, width=w, anchor="e" if cid in ("projected", "actual", "over_under") else "w")
@@ -2231,7 +2445,7 @@ class ClearBudgetDesktopApp:
             sym = "$"
             fx = get_eur_to_usd_rate(self.data)
             pnl = compute_budget_pnl_sheet(self.data, period_mode=state["mode"], month_key=state["month_key"])
-            period_lbl.config(text=f"Budget Statement (USD $)  ·  {pnl['periodLabel']}")
+            period_lbl.config(text=f"USD $  ·  {pnl['periodLabel']}")
             show_z = bool(show_zero_var.get())
 
             # Update 3 Budget Statement KPI cards (USD primary + EUR equivalent)
@@ -2254,8 +2468,9 @@ class ClearBudgetDesktopApp:
             nv, nsub = pnl_kpis["net"]
             net_act = pnl["netActual"]
             net_sgn = "+" if net_act >= 0 else "-"
+            net_eur = convert_currency(abs(net_act), "USD", "EUR", fx)
             nv.config(
-                text=f"{net_sgn}{format_dual_eur_usd(abs(net_act), 'USD', fx)}",
+                text=f"{net_sgn}{format_money(abs(net_act), '$')} ({net_sgn}{format_money(net_eur, '€')})",
                 fg=ACCENT if net_act >= 0 else DANGER,
             )
             nsub.config(
@@ -2270,19 +2485,21 @@ class ClearBudgetDesktopApp:
                     n += 1
                 return f"{base}__dup{n}"
 
-            # SECTION 1: INCOME / REVENUES
-            tree.insert("", "end", iid="hdr_inc", values=("", "INCOME / REVENUES", "", "", ""), tags=("sec_hdr",))
+            # SECTION 1: 1000 INCOME / REVENUES
+            tree.insert("", "end", iid="hdr_inc", values=("1000", "INCOME / REVENUES", "", "", ""), tags=("sec_hdr",))
             for idx, r in enumerate(pnl["incomeCategoryRows"]):
                 iid = _unique_iid(f"inc::{idx}::{r['id']}")
                 row_meta[iid] = r
                 tag = ("under_bud",) if r["statusLevel"] == "under" else (("near_bud",) if r["statusLevel"] == "near" else ())
+                code = r.get("accountCode", "")
+                disp_item = f"{code}  {r['name']}" if code else r["name"]
                 tree.insert(
                     "",
                     "end",
                     iid=iid,
                     values=(
                         "",
-                        r["name"],
+                        disp_item,
                         format_money(r["budgeted"], sym),
                         format_money(r["actual"], sym),
                         _fmt_signed(r["variance"], sym),
@@ -2304,8 +2521,8 @@ class ClearBudgetDesktopApp:
             )
             tree.insert("", "end", iid="sp_1", values=("", "", "", "", ""))
 
-            # SECTION 2: FIXED / RECURRING MONTHLY EXPENSES
-            tree.insert("", "end", iid="hdr_exp", values=("", "FIXED / RECURRING MONTHLY EXPENSES", "", "", ""), tags=("sec_hdr",))
+            # SECTION 2: 2000 FIXED / RECURRING MONTHLY EXPENSES
+            tree.insert("", "end", iid="hdr_exp", values=("2000", "FIXED / RECURRING MONTHLY EXPENSES", "", "", ""), tags=("sec_hdr",))
             for r in pnl["fixedExpenseRows"]:
                 if not show_z and r["budgeted"] == 0 and r["actual"] == 0:
                     continue
@@ -2314,13 +2531,15 @@ class ClearBudgetDesktopApp:
                 st_lvl = r["statusLevel"]
                 tags = ("over_bud",) if st_lvl == "over" else (("near_bud",) if st_lvl == "near" else (("under_bud",) if st_lvl == "under" else ()))
                 cnt_txt = f" ({r['txCount']})" if r.get("txCount", 0) > 1 else ""
+                code = r.get("accountCode", "")
+                disp_item = f"{code}  {r['name']}{cnt_txt}" if code else f"{r['name']}{cnt_txt}"
                 tree.insert(
                     "",
                     "end",
                     iid=iid,
                     values=(
                         "",
-                        f"{r['name']}{cnt_txt}",
+                        disp_item,
                         format_money(r["budgeted"], sym),
                         format_money(r["actual"], sym),
                         _fmt_signed(r["variance"], sym),
@@ -2342,27 +2561,31 @@ class ClearBudgetDesktopApp:
             )
             tree.insert("", "end", iid="sp_2", values=("", "", "", "", ""))
 
-            # SECTION 3: REGULAR EXPENSES (Grouped into GENERAL, TAXES, INSURANCE, HOME, VEHICLE)
-            tree.insert("", "end", iid="hdr_reg", values=("", "REGULAR EXPENSES", "", "", ""), tags=("sec_hdr",))
+            # SECTION 3: 3000 REGULAR EXPENSES (3100 GENERAL, 3200 TAXES, 3300 INSURANCE, 3400 HOME, 3500 VEHICLE)
+            tree.insert("", "end", iid="hdr_reg", values=("3000", "REGULAR EXPENSES", "", "", ""), tags=("sec_hdr",))
             for grp in pnl["regularExpenseGroups"]:
                 g_key = grp["groupKey"]
                 vis_rows = [r for r in grp["rows"] if show_z or r["budgeted"] != 0 or r["actual"] != 0]
                 if not vis_rows and not show_z:
                     continue
-                tree.insert("", "end", iid=f"grp::{g_key}", values=(grp["groupTitle"], "", "", "", ""), tags=("grp_hdr",))
+                g_code = grp.get("groupCode", "")
+                g_disp = f"{g_code}  {grp['groupTitle']}" if g_code else grp["groupTitle"]
+                tree.insert("", "end", iid=f"grp::{g_key}", values=(g_disp, "", "", "", ""), tags=("grp_hdr",))
                 for idx, r in enumerate(vis_rows):
                     iid = _unique_iid(f"rexp::{g_key}::{r['id'] or idx}")
                     row_meta[iid] = r
                     st_lvl = r["statusLevel"]
                     tags = ("over_bud",) if st_lvl == "over" else (("near_bud",) if st_lvl == "near" else (("under_bud",) if st_lvl == "under" else ()))
                     cnt_txt = f" ({r['txCount']})" if r.get("txCount", 0) > 1 else ""
+                    code = r.get("accountCode", "")
+                    disp_item = f"{code}  {r['name']}{cnt_txt}" if code else f"{r['name']}{cnt_txt}"
                     tree.insert(
                         "",
                         "end",
                         iid=iid,
                         values=(
                             "",
-                            f"{r['name']}{cnt_txt}",
+                            disp_item,
                             format_money(r["budgeted"], sym),
                             format_money(r["actual"], sym),
                             _fmt_signed(r["variance"], sym),
@@ -2852,6 +3075,7 @@ class ClearBudgetDesktopApp:
         self._btn(foot, "Del Cat", delete_budget_category, danger=True, small=True).pack(side="left", padx=(0, 8))
         self._btn(foot, "+ Income", lambda: self.open_add_income_dialog(parent=win), small=True).pack(side="left", padx=(0, 5))
         self._btn(foot, "+ Expense", add_expense_from_budget, small=True).pack(side="left", padx=(0, 5))
+        self._btn(foot, "Compare vs Prior Yrs", lambda: self.open_period_comparison_window(parent=win), small=True).pack(side="left", padx=(0, 5))
         self._btn(foot, "Close", win.destroy, small=True).pack(side="right")
 
         self._budget_edit_projected = edit_selected_pnl_row
@@ -2859,6 +3083,304 @@ class ClearBudgetDesktopApp:
 
         self._register_window_refresher(win, refresh_sheet)
         refresh_sheet()
+
+    def open_period_comparison_window(self, parent: tk.Misc | None = None) -> None:
+        win, outer = self._create_themed_dialog(
+            "Compare vs Prior 2 Years — Mo/Mo · Qt/Qt · Yr/Yr",
+            1160,
+            740,
+            resizable=True,
+            modal=False,
+            singleton_key="period_compare_win",
+        )
+        if getattr(win, "_built", False):
+            return
+        setattr(win, "_built", True)
+
+        body = tk.Frame(outer, bg=SURFACE)
+        body.pack(fill="both", expand=True, padx=12, pady=10)
+
+        today = today_iso()
+        c_state: dict[str, Any] = {
+            "mode": "monthly",
+            "year": int(today[:4]),
+            "month": int(today[5:7]),
+            "quarter": ((int(today[5:7]) - 1) // 3) + 1,
+        }
+        show_zero_var = tk.BooleanVar(value=False)
+
+        ctrl_wrap = self._card(body, bg=BG, border_color=CTRL_BORDER, parent_bg=SURFACE)
+        ctrl_wrap.pack(fill="x", pady=(0, 8))
+        ctrl = ctrl_wrap.body
+
+        mode_btns: dict[str, OvalButton] = {}
+
+        def set_mode(m: str) -> None:
+            c_state["mode"] = m
+            for mk_name, b in mode_btns.items():
+                b.set_primary(mk_name == m)
+            refresh_cmp()
+
+        for m_key, m_lbl in [("monthly", "MO / MO"), ("quarterly", "QT / QT"), ("annual", "YR / YR")]:
+            b = self._btn(ctrl, m_lbl, lambda k=m_key: set_mode(k), primary=(m_key == "monthly"), small=True)
+            b.pack(side="left", padx=(0, 6))
+            mode_btns[m_key] = b
+
+        def step_period(delta: int) -> None:
+            m = c_state["mode"]
+            if m == "monthly":
+                nm = c_state["month"] + delta
+                ny = c_state["year"]
+                while nm < 1:
+                    nm += 12
+                    ny -= 1
+                while nm > 12:
+                    nm -= 12
+                    ny += 1
+                c_state["month"] = nm
+                c_state["year"] = ny
+                c_state["quarter"] = ((nm - 1) // 3) + 1
+            elif m == "quarterly":
+                nq = c_state["quarter"] + delta
+                ny = c_state["year"]
+                while nq < 1:
+                    nq += 4
+                    ny -= 1
+                while nq > 4:
+                    nq -= 4
+                    ny += 1
+                c_state["quarter"] = nq
+                c_state["year"] = ny
+            else:
+                c_state["year"] += delta
+            refresh_cmp()
+
+        self._btn(ctrl, "◀", lambda: step_period(-1), small=True).pack(side="left", padx=(8, 4))
+        period_lbl = tk.Label(ctrl, text="", bg=BG, fg=BORDER, font=self._font(1, bold=True))
+        period_lbl.pack(side="left", padx=6)
+        self._btn(ctrl, "▶", lambda: step_period(1), small=True).pack(side="left", padx=(4, 10))
+
+        tk.Checkbutton(
+            ctrl,
+            text="Show $0 rows",
+            variable=show_zero_var,
+            command=lambda: refresh_cmp(),
+            bg=BG,
+            fg=MUTED,
+            selectcolor=BG,
+            activebackground=BG,
+            activeforeground=FG,
+            font=self._font(-1),
+        ).pack(side="right", padx=(0, 6))
+
+        # 3 Summary KPI cards
+        kpi_row = tk.Frame(body, bg=SURFACE)
+        kpi_row.pack(fill="x", pady=(0, 8))
+        for i in range(3):
+            kpi_row.columnconfigure(i, weight=1, uniform="cmp_kpi")
+
+        cmp_kpis: dict[str, tuple[tk.Label, tk.Label]] = {}
+        for col_i, (k_key, k_title, b_col, v_col) in enumerate(
+            [
+                ("inc", "TOTAL INCOME", ACCENT, ACCENT),
+                ("exp", "TOTAL EXPENSES", CTRL_BORDER, WARN),
+                ("net", "NET PROFIT / (LOSS)", BORDER, BORDER),
+            ]
+        ):
+            cw = self._card(kpi_row, bg=BG, border_color=b_col, parent_bg=SURFACE)
+            cw.grid(row=0, column=col_i, sticky="nsew", padx=(0 if col_i == 0 else 8, 0))
+            cb = cw.body
+            tk.Label(cb, text=k_title, bg=BG, fg=MUTED, font=self._font(-2, bold=True)).pack(anchor="w", padx=6, pady=(2, 1))
+            vl = tk.Label(cb, text="$0.00", bg=BG, fg=v_col, font=self._font(4, bold=True))
+            vl.pack(anchor="w", padx=6)
+            sl = tk.Label(cb, text="", bg=BG, fg=MUTED, font=self._font(-2))
+            sl.pack(anchor="w", padx=6, pady=(1, 2))
+            cmp_kpis[k_key] = (vl, sl)
+
+        # 6-column Comparison Treeview
+        tbl_wrap = self._card(body, bg=BG, border_color=CTRL_BORDER, parent_bg=SURFACE)
+        tbl_wrap.pack(fill="both", expand=True, pady=(0, 8))
+        tbl = tbl_wrap.body
+
+        cols = ("group", "item", "cur", "prev1", "prev2", "delta")
+        tree = ttk.Treeview(tbl, columns=cols, show="headings", height=18)
+        vsb = ttk.Scrollbar(tbl, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=vsb.set)
+        tree.pack(side="left", fill="both", expand=True)
+        vsb.pack(side="right", fill="y")
+
+        for cid, lbl, w in [
+            ("group", "Code / Group", 125),
+            ("item", "Category / Item", 335),
+            ("cur", "Current", 135),
+            ("prev1", "Prior Yr (-1)", 135),
+            ("prev2", "2 Yrs Ago (-2)", 135),
+            ("delta", "Δ vs Prior Yr", 175),
+        ]:
+            tree.heading(cid, text=lbl)
+            tree.column(cid, width=w, anchor="e" if cid in ("cur", "prev1", "prev2", "delta") else "w")
+
+        tree.tag_configure("sec_hdr", foreground=BORDER, font=self._font(0, bold=True))
+        tree.tag_configure("cat_sub", foreground=FG, font=self._font(0, bold=True))
+        tree.tag_configure("tot_row", foreground=ACCENT, font=self._font(1, bold=True))
+        tree.tag_configure("good", foreground=ACCENT)
+        tree.tag_configure("bad", foreground=DANGER)
+        tree.tag_configure("muted", foreground=MUTED)
+
+        last_comp: dict[str, Any] = {}
+
+        def _fmt_delta(delta: float, pct: float | None) -> str:
+            sgn = "+" if delta > 0 else ("-" if delta < 0 else "")
+            base = f"{sgn}{format_money(abs(delta), '$')}"
+            if pct is not None:
+                return f"{base} ({pct:+.1f}%)"
+            return base
+
+        def refresh_cmp() -> None:
+            comp = compute_period_comparison(
+                self.data,
+                mode=c_state["mode"],
+                year=c_state["year"],
+                month=c_state["month"],
+                quarter=c_state["quarter"],
+            )
+            last_comp.clear()
+            last_comp.update(comp)
+
+            l0, l1, l2 = comp["labels"]
+            fx = comp["eurToUsd"]
+            period_lbl.config(text=comp["title"])
+            tree.heading("cur", text=l0)
+            tree.heading("prev1", text=l1)
+            tree.heading("prev2", text=l2)
+            tree.heading("delta", text=f"Δ ({l0} vs {l1})")
+
+            ti = comp["totals"]["income"]
+            te = comp["totals"]["expense"]
+            tn = comp["totals"]["net"]
+
+            iv, isub = cmp_kpis["inc"]
+            iv.config(text=format_dual_eur_usd(ti["cur"], "USD", fx))
+            isub.config(text=f"{l1}: {format_money(ti['prev1'], '$')}  ·  {l2}: {format_money(ti['prev2'], '$')}  ·  Δ {_fmt_delta(ti['delta'], ti['deltaPct'])}")
+
+            ev, esub = cmp_kpis["exp"]
+            ev.config(text=format_dual_eur_usd(te["cur"], "USD", fx))
+            esub.config(text=f"{l1}: {format_money(te['prev1'], '$')}  ·  {l2}: {format_money(te['prev2'], '$')}  ·  Δ {_fmt_delta(te['delta'], te['deltaPct'])}")
+
+            nv, nsub = cmp_kpis["net"]
+            nsgn = "+" if tn["cur"] >= 0 else "-"
+            neur = convert_currency(abs(tn["cur"]), "USD", "EUR", fx)
+            nv.config(text=f"{nsgn}{format_money(abs(tn['cur']), '$')} ({nsgn}{format_money(neur, '€')})", fg=ACCENT if tn["cur"] >= 0 else DANGER)
+            nsub.config(text=f"{l1}: {format_money(tn['prev1'], '$')}  ·  {l2}: {format_money(tn['prev2'], '$')}  ·  Δ {_fmt_delta(tn['delta'], tn['deltaPct'])}")
+
+            tree.delete(*tree.get_children())
+            show_z = bool(show_zero_var.get())
+
+            def _row_tag(delta: float, is_income_row: bool) -> tuple[str, ...]:
+                if abs(delta) < 0.005:
+                    return ()
+                fav = (delta > 0) if is_income_row else (delta < 0)
+                return ("good",) if fav else ("bad",)
+
+            # 1000 INCOME
+            tree.insert("", "end", values=("1000", "INCOME / REVENUES", "", "", "", ""), tags=("sec_hdr",))
+            for r in comp["incomeRows"]:
+                if not show_z and r["cur"] == 0 and r["prev1"] == 0 and r["prev2"] == 0:
+                    continue
+                lbl = f"{r['code']}  {r['name']}" if r["code"] else r["name"]
+                tree.insert(
+                    "",
+                    "end",
+                    values=("", lbl, format_money(r["cur"], "$"), format_money(r["prev1"], "$"), format_money(r["prev2"], "$"), _fmt_delta(r["delta"], r["deltaPct"])),
+                    tags=_row_tag(r["delta"], True),
+                )
+            tree.insert(
+                "",
+                "end",
+                values=("", "TOTAL INCOME", format_money(ti["cur"], "$"), format_money(ti["prev1"], "$"), format_money(ti["prev2"], "$"), _fmt_delta(ti["delta"], ti["deltaPct"])),
+                tags=("tot_row",),
+            )
+            tree.insert("", "end", values=("", "", "", "", "", ""))
+
+            # 2000 FIXED EXPENSES
+            tree.insert("", "end", values=("2000", "FIXED / RECURRING EXPENSES", "", "", "", ""), tags=("sec_hdr",))
+            for r in comp["fixedRows"]:
+                if not show_z and r["cur"] == 0 and r["prev1"] == 0 and r["prev2"] == 0:
+                    continue
+                lbl = f"{r['code']}  {r['name']}" if r["code"] else r["name"]
+                tree.insert(
+                    "",
+                    "end",
+                    values=("", lbl, format_money(r["cur"], "$"), format_money(r["prev1"], "$"), format_money(r["prev2"], "$"), _fmt_delta(r["delta"], r["deltaPct"])),
+                    tags=_row_tag(r["delta"], False),
+                )
+            tf = comp["totals"]["fixedExpense"]
+            tree.insert(
+                "",
+                "end",
+                values=("", "Subtotal — Fixed Expenses", format_money(tf["cur"], "$"), format_money(tf["prev1"], "$"), format_money(tf["prev2"], "$"), _fmt_delta(tf["delta"], tf["deltaPct"])),
+                tags=("cat_sub",),
+            )
+            tree.insert("", "end", values=("", "", "", "", "", ""))
+
+            # 3000 REGULAR EXPENSE GROUPS
+            for g in comp["regularGroups"]:
+                g_rows = [r for r in g["rows"] if show_z or r["cur"] != 0 or r["prev1"] != 0 or r["prev2"] != 0]
+                if not show_z and not g_rows:
+                    continue
+                tree.insert("", "end", values=(g["groupCode"], g["groupTitle"], "", "", "", ""), tags=("sec_hdr",))
+                for r in g_rows:
+                    lbl = f"{r['code']}  {r['name']}" if r["code"] else r["name"]
+                    tree.insert(
+                        "",
+                        "end",
+                        values=("", lbl, format_money(r["cur"], "$"), format_money(r["prev1"], "$"), format_money(r["prev2"], "$"), _fmt_delta(r["delta"], r["deltaPct"])),
+                        tags=_row_tag(r["delta"], False),
+                    )
+                tree.insert(
+                    "",
+                    "end",
+                    values=("", g["subtotalLabel"], format_money(g["cur"], "$"), format_money(g["prev1"], "$"), format_money(g["prev2"], "$"), _fmt_delta(g["delta"], g["deltaPct"])),
+                    tags=("cat_sub",),
+                )
+                tree.insert("", "end", values=("", "", "", "", "", ""))
+
+            tree.insert(
+                "",
+                "end",
+                values=("", "TOTAL EXPENSES", format_money(te["cur"], "$"), format_money(te["prev1"], "$"), format_money(te["prev2"], "$"), _fmt_delta(te["delta"], te["deltaPct"])),
+                tags=("cat_sub",),
+            )
+            tree.insert(
+                "",
+                "end",
+                values=("", "NET PROFIT / (LOSS)", format_money(tn["cur"], "$"), format_money(tn["prev1"], "$"), format_money(tn["prev2"], "$"), _fmt_delta(tn["delta"], tn["deltaPct"])),
+                tags=("tot_row",),
+            )
+
+        def download_cmp_csv() -> None:
+            if not last_comp:
+                return
+            slug = f"ClearBudget_Compare_{last_comp['mode']}_{last_comp['year']}.csv"
+            fpath = filedialog.asksaveasfilename(
+                parent=win,
+                title="Save Multi-Year Comparison CSV",
+                defaultextension=".csv",
+                initialfile=slug,
+                filetypes=[("CSV Files", "*.csv"), ("All Files", "*.*")],
+            )
+            if not fpath:
+                return
+            Path(fpath).write_text(export_period_comparison_csv(last_comp), encoding="utf-8-sig")
+            self._info("Comparison Saved", f"Saved comparison report to:\n{fpath}", parent=win)
+
+        c_foot = tk.Frame(body, bg=SURFACE)
+        c_foot.pack(fill="x")
+        self._btn(c_foot, "Download Comparison CSV", download_cmp_csv, primary=True, small=True).pack(side="left")
+        self._btn(c_foot, "Close", win.destroy, small=True).pack(side="right")
+
+        self._register_window_refresher(win, refresh_cmp)
+        refresh_cmp()
 
     def open_budget_category_entries_window(
         self,
@@ -2919,11 +3441,22 @@ class ClearBudgetDesktopApp:
             rows = get_budget_row_transactions(
                 self.data, rk, item_id=item_id, item_name=item_name, period_mode=period_mode, month_key=mk
             )
-            tot = round_money(sum(float(t.get("amount", 0.0)) for t in rows))
+            fx = get_eur_to_usd_rate(self.data)
+            tot_usd = round_money(
+                sum(
+                    convert_currency(
+                        float(t.get("amount", 0.0)),
+                        get_tx_currency(t, self.data),
+                        "USD",
+                        float(t.get("fxEurToUsd") or fx),
+                    )
+                    for t in rows
+                )
+            )
             summary_lbl.config(
                 text=(
                     f"{item_name}   ·   Period: {period_mode.upper()} ({mk})   ·   "
-                    f"Entries: {len(rows)}   ·   Total: {format_money(tot, sym)}   ·   "
+                    f"Entries: {len(rows)}   ·   Total: {format_dual_eur_usd(tot_usd, 'USD', fx)}   ·   "
                     "Double-click any entry to Edit"
                 )
             )
@@ -3205,15 +3738,23 @@ class ClearBudgetDesktopApp:
 
         def refresh_all_exp() -> None:
             sym = self._sym()
-            cat_vals = ["All Categories"] + sorted(
-                [c["name"] for c in self.data.get("categories", []) if not c.get("deletedAt") and c.get("kind", "expense") == "expense"],
-                key=str.lower,
+            acodes = get_category_account_codes(self.data)
+            exp_cats_sorted = sorted(
+                [c for c in self.data.get("categories", []) if not c.get("deletedAt") and c.get("kind", "expense") == "expense"],
+                key=lambda c: (int(acodes.get(c["id"], "9999")), str(c.get("name", "")).lower()),
             )
+            cat_vals = ["All Categories"] + [
+                f"{acodes[c['id']]}  {c['name']}" if c["id"] in acodes else c["name"]
+                for c in exp_cats_sorted
+            ]
             self.all_exp_cat_drop.set_values(cat_vals)
             if cat_f_var.get() not in cat_vals:
                 cat_f_var.set("All Categories")
 
-            cat_map = {c["id"]: c["name"] for c in self.data.get("categories", [])}
+            cat_map = {
+                c["id"]: (f"{acodes[c['id']]}  {c['name']}" if c["id"] in acodes else c["name"])
+                for c in self.data.get("categories", [])
+            }
             bank_by_id = {b["id"]: b for b in self.data.get("banks", [])}
             card_by_id = {c["id"]: c for c in self.data.get("creditCards", [])}
 
@@ -3243,7 +3784,9 @@ class ClearBudgetDesktopApp:
                     acct = str(tx.get("paymentLabel") or chan)
                 if tf != "All Types" and chan != tf:
                     continue
-                if cf != "All Categories" and cname.lower() != cf.lower():
+                cf_clean = re.sub(r"^\d{4}\s+", "", cf).strip()
+                cname_clean = re.sub(r"^\d{4}\s+", "", cname).strip()
+                if cf != "All Categories" and cname_clean.lower() != cf_clean.lower():
                     continue
                 if q and q not in f"{tx.get('merchant', '')} {acct} {cname} {chan} {tx.get('date', '')}".lower():
                     continue
@@ -3289,7 +3832,9 @@ class ClearBudgetDesktopApp:
                 cname = f"{method} Transfer"
                 if tf != "All Types" and chan != tf:
                     continue
-                if cf != "All Categories" and cname.lower() != cf.lower():
+                cf_clean = re.sub(r"^\d{4}\s+", "", cf).strip()
+                cname_clean = re.sub(r"^\d{4}\s+", "", cname).strip()
+                if cf != "All Categories" and cname_clean.lower() != cf_clean.lower():
                     continue
                 if q and q not in f"{recip} {purp} {acct} {cname} {chan} {tr.get('date', '')}".lower():
                     continue
@@ -3542,7 +4087,12 @@ class ClearBudgetDesktopApp:
 
         def refresh_cash_txs() -> None:
             sym = self._sym()
-            cat_map = {c["id"]: c["name"] for c in self.data.get("categories", []) if not c.get("deletedAt")}
+            acodes_cash = get_category_account_codes(self.data)
+            cat_map = {
+                c["id"]: (f"{acodes_cash[c['id']]}  {c['name']}" if c["id"] in acodes_cash else c["name"])
+                for c in self.data.get("categories", [])
+                if not c.get("deletedAt")
+            }
             bank_map = {
                 b["id"]: format_account_label(b)
                 for b in self.data.get("banks", [])
@@ -4141,7 +4691,8 @@ class ClearBudgetDesktopApp:
             sub_type_drop.grid_forget()
             if exp_mode_var.get() != "fixed":
                 return
-            key = cat_var.get().strip().lower()
+            cobj = cat_obj_by_label.get(cat_var.get().strip())
+            key = (str(cobj.get("name", "")) if cobj else re.sub(r"^\d{4}\s+", "", cat_var.get())).strip().lower()
             opts = FIXED_SUBTYPE_OPTIONS.get(key)
             if not opts:
                 return
@@ -4149,7 +4700,6 @@ class ClearBudgetDesktopApp:
             sub_type_lbl.config(text=lbl_txt)
             sub_type_drop.set_values(list(opts))
             if sub_type_var.get() not in opts:
-                cobj = cat_obj_by_label.get(cat_var.get().strip())
                 pref_sub = str(cobj.get("fixedSubType", "")) if cobj else ""
                 sub_type_var.set(pref_sub if pref_sub in opts else opts[0])
             sub_type_lbl.grid(row=6, column=0, sticky="w", pady=5, padx=(0, 12))
@@ -4205,6 +4755,7 @@ class ClearBudgetDesktopApp:
 
         def refresh_type_dropdown(select_name: str | None = None, select_id: str | None = None) -> None:
             is_fx = exp_mode_var.get() == "fixed"
+            acodes = get_category_account_codes(self.data)
             filtered = sorted(
                 [
                     c
@@ -4213,7 +4764,7 @@ class ClearBudgetDesktopApp:
                     and c.get("kind", "expense") == "expense"
                     and bool(c.get("isFixedCost", False)) == is_fx
                 ],
-                key=lambda c: str(c.get("name", "")).lower(),
+                key=lambda c: (int(acodes.get(c["id"], "9999")), str(c.get("name", "")).lower()),
             )
             cat_id_by_label.clear()
             cat_label_by_id.clear()
@@ -4222,9 +4773,11 @@ class ClearBudgetDesktopApp:
                 nm = str(c.get("name", "")).strip()
                 if not nm:
                     continue
-                cat_id_by_label[nm] = c["id"]
-                cat_label_by_id[c["id"]] = nm
-                cat_obj_by_label[nm] = c
+                code = acodes.get(c["id"], "")
+                disp = f"{code}  {nm}" if code else nm
+                cat_id_by_label[disp] = c["id"]
+                cat_label_by_id[c["id"]] = disp
+                cat_obj_by_label[disp] = c
             labels = list(cat_id_by_label.keys())
             if not labels:
                 labels = [EMPTY_FIXED_PLACEHOLDER] if is_fx else ["Misc"]
@@ -4234,6 +4787,12 @@ class ClearBudgetDesktopApp:
                 target_lbl = cat_label_by_id[select_id]
             elif select_name and select_name in labels:
                 target_lbl = select_name
+            elif select_name:
+                match_disp = next(
+                    (lbl for lbl, co in cat_obj_by_label.items() if str(co.get("name", "")).strip() == select_name),
+                    "",
+                )
+                target_lbl = match_disp
             elif cat_var.get() in labels:
                 target_lbl = cat_var.get()
             else:
@@ -5198,7 +5757,11 @@ class ClearBudgetDesktopApp:
         def refresh_recurring() -> None:
             tree.delete(*tree.get_children())
             sym = self._sym()
-            cat_map = {c["id"]: c["name"] for c in self.data.get("categories", [])}
+            acodes = get_category_account_codes(self.data)
+            cat_map = {
+                c["id"]: (f"{acodes[c['id']]}  {c['name']}" if c["id"] in acodes else c["name"])
+                for c in self.data.get("categories", [])
+            }
             card_map = {c["id"]: format_card_label(c) for c in self.data.get("creditCards", [])}
             bank_map = {b["id"]: format_account_label(b) for b in self.data.get("banks", [])}
             recs = [
@@ -5603,11 +6166,14 @@ class ClearBudgetDesktopApp:
                     f"Spent ({mk}): {format_money(total_spent, sym)}"
                 )
             )
+            acodes_bud = get_category_account_codes(self.data)
             for row in rows:
                 cat = row["category"]
                 cat_sym = symbol_from_currency_code(str(cat.get("currency") or "USD"))
                 is_fixed = bool(cat.get("isFixedCost", False))
-                disp_name = f"{cat['name']} (Fixed Cost)" if is_fixed else cat["name"]
+                c_code = acodes_bud.get(cat["id"], "")
+                base_nm = f"{c_code}  {cat['name']}" if c_code else cat["name"]
+                disp_name = f"{base_nm} (Fixed Cost)" if is_fixed else base_nm
                 freq_lbl = FIXED_FREQUENCY_LABEL.get(str(cat.get("frequency") or "monthly"), "Monthly")
                 due_d = int(cat.get("dueDay") or 0)
                 due_txt = str(cat.get("nextDueDate") or (f"Day {due_d}" if due_d > 0 else "—"))
@@ -5733,21 +6299,23 @@ class ClearBudgetDesktopApp:
 
         src_obj = existing_fixed if is_edit_fixed else existing
         kind_choices = [
-            "Pay / Salary",
-            "Social Security / Pension",
-            "Rent Received",
-            "Interest / Dividends",
-            "Stock Sales (Brokerage)",
-            "Stock Sales (IRA)",
-            "Refunds",
-            "Item Sold",
-            "Other Income",
+            "1010  Pay / Salary",
+            "1020  Social Security / Pension",
+            "1030  Interest / Dividends",
+            "1040  Rent Received",
+            "1050  Stock Sales (Brokerage)",
+            "1060  Stock Sales (IRA)",
+            "1070  Refunds",
+            "1080  Item Sold",
+            "1090  Other Income",
         ]
-        init_kind = str(src_obj.get("incomeKind", kind_choices[0])) if src_obj else kind_choices[0]
-        if init_kind == "Stock Sales":
-            init_kind = "Stock Sales (Brokerage)"
-        if init_kind not in kind_choices:
-            init_kind = kind_choices[0]
+        raw_init_kind = str(src_obj.get("incomeKind", "Pay / Salary")) if src_obj else "Pay / Salary"
+        if raw_init_kind == "Stock Sales":
+            raw_init_kind = "Stock Sales (Brokerage)"
+        init_kind = next(
+            (kc for kc in kind_choices if re.sub(r"^\d{4}\s+", "", kc).lower() == raw_init_kind.strip().lower()),
+            kind_choices[0],
+        )
         kind_v = tk.StringVar(value=init_kind)
 
         src_v = tk.StringVar(
@@ -6034,7 +6602,7 @@ class ClearBudgetDesktopApp:
                 self._error("Invalid Amount", "Please enter an income amount greater than 0.", parent=win)
                 return
 
-            ikind = kind_v.get().strip() or "Pay / Salary"
+            ikind = re.sub(r"^\d{4}\s+", "", kind_v.get().strip()).strip() or "Pay / Salary"
             src = src_v.get().strip() or ikind
             bank_id = bank_id_by_lbl.get(bank_v.get().strip(), "")
             chosen_m = method_v.get().strip()
@@ -6889,7 +7457,15 @@ class ClearBudgetDesktopApp:
             if self.tx_acct_filter_var.get() not in dedup_accts:
                 self.tx_acct_filter_var.set("All Accounts")
 
-            cat_vals = ["All Categories"] + sorted([c["name"] for c in self.data["categories"] if not c.get("deletedAt")], key=str.lower)
+            acodes_tx = get_category_account_codes(self.data)
+            all_active_cats = sorted(
+                [c for c in self.data["categories"] if not c.get("deletedAt")],
+                key=lambda c: (int(acodes_tx.get(c["id"], "9999")), str(c["name"]).lower()),
+            )
+            cat_vals = ["All Categories"] + [
+                f"{acodes_tx[c['id']]}  {c['name']}" if c["id"] in acodes_tx else c["name"]
+                for c in all_active_cats
+            ]
             self.tx_cat_filter_drop.set_values(cat_vals)
             if self.tx_cat_filter_var.get() not in cat_vals:
                 self.tx_cat_filter_var.set("All Categories")
@@ -6939,7 +7515,8 @@ class ClearBudgetDesktopApp:
 
                 if acct_f != "All Accounts" and acct_base != acct_f:
                     continue
-                if cat_f != "All Categories" and cat_name != cat_f:
+                cat_f_clean = re.sub(r"^\d{4}\s+", "", cat_f).strip()
+                if cat_f != "All Categories" and cat_name != cat_f_clean:
                     continue
                 tx_date = str(tx.get("date", ""))
                 if d_from and tx_date < d_from:
@@ -6962,7 +7539,9 @@ class ClearBudgetDesktopApp:
                 sign = "+" if is_pos else "-"
                 note = tx.get("note", "")
                 merch_disp = f"{tx['merchant']}  ({note})" if note else tx["merchant"]
-                cat_disp = f"{cat_name} (Fixed Cost)" if cat.get("isFixedCost") else cat_name
+                tx_ccode = acodes_tx.get(str(tx.get("categoryId", "")), "")
+                cat_lbl_base = f"{tx_ccode}  {cat_name}" if tx_ccode else cat_name
+                cat_disp = f"{cat_lbl_base} (Fixed Cost)" if cat.get("isFixedCost") else cat_lbl_base
                 enriched.append(
                     {
                         "tx": tx,
@@ -7675,7 +8254,11 @@ class ClearBudgetDesktopApp:
     ) -> None:
         tree.delete(*tree.get_children())
         sym = self._sym()
-        cat_map = {c["id"]: c["name"] for c in self.data["categories"]}
+        acodes_acct = get_category_account_codes(self.data)
+        cat_map = {
+            c["id"]: (f"{acodes_acct[c['id']]}  {c['name']}" if c["id"] in acodes_acct else c["name"])
+            for c in self.data["categories"]
+        }
         sort_col, sort_desc = sort_state
 
         def cat_label_for(tx: dict[str, Any]) -> str:
@@ -7684,7 +8267,16 @@ class ClearBudgetDesktopApp:
             if tx.get("type") == "income":
                 ik = str(tx.get("incomeKind") or "").strip()
                 if ik:
-                    return ik
+                    ik_l = ik.lower()
+                    inc_code = (
+                        "1010" if any(k in ik_l for k in ("pay", "salary")) else
+                        "1020" if ("social security" in ik_l or "pension" in ik_l) else
+                        "1030" if ("interest" in ik_l or "dividend" in ik_l) else
+                        "1040" if "rent" in ik_l else
+                        "1060" if ("stock sale" in ik_l and "ira" in ik_l) else
+                        "1050" if "stock sale" in ik_l else "1070"
+                    )
+                    return f"{inc_code}  {ik}"
             return cat_map.get(tx.get("categoryId", ""), "Misc / General")
 
         rows_data: list[dict[str, Any]] = []
@@ -8569,6 +9161,121 @@ class ClearBudgetDesktopApp:
         for fpath in selected_paths:
             self._import_single_statement_file(Path(fpath), target_bank=target_bank, target_card=target_card, parent=parent)
 
+    def _open_csv_column_mapper_dialog(
+        self,
+        file_path: Path,
+        parent: tk.Misc | None = None,
+        initial_map: dict[str, int] | None = None,
+    ) -> dict[str, int] | None:
+        """Interactive CSV Column Mapper dialog so ANY bank/card CSV layout can be imported cleanly."""
+        info = inspect_csv_headers(file_path)
+        headers = info["headers"]
+        if not headers:
+            self._error("Empty File", "Could not read any columns from this CSV file.", parent=parent)
+            return None
+
+        dlg, d_out = self._create_themed_dialog(f"Map CSV Columns — {file_path.name}", 820, 600, modal=True)
+        db = tk.Frame(d_out, bg=SURFACE)
+        db.pack(fill="both", expand=True, padx=14, pady=12)
+
+        tk.Label(
+            db,
+            text="Match your bank/card CSV columns below. Preview shows the first 3 rows from your file.",
+            bg=SURFACE,
+            fg=MUTED,
+            font=self._font(-1),
+            anchor="w",
+        ).pack(fill="x", pady=(0, 8))
+
+        # Sample preview table (first 3 rows)
+        prev_card = self._card(db, bg=BG, border_color=CTRL_BORDER, parent_bg=SURFACE)
+        prev_card.pack(fill="x", pady=(0, 10))
+        prev_tree = ttk.Treeview(prev_card.body, columns=[f"c{i}" for i in range(len(headers))], show="headings", height=3)
+        for i, h in enumerate(headers):
+            prev_tree.heading(f"c{i}", text=f"[{i + 1}] {h or f'Col {i + 1}'}")
+            prev_tree.column(f"c{i}", width=max(90, min(155, 760 // max(1, len(headers)))), anchor="w")
+        for srow in info["sampleRows"]:
+            padded = [srow[i] if i < len(srow) else "" for i in range(len(headers))]
+            prev_tree.insert("", "end", values=padded)
+        prev_tree.pack(fill="x", expand=True)
+
+        choices = ["(None)"] + [f"[{i + 1}] {h or f'Column {i + 1}'}" for i, h in enumerate(headers)]
+        det = initial_map if initial_map is not None else info["detected"]
+
+        def _choice_for(idx: int) -> str:
+            return choices[idx + 1] if (0 <= idx < len(headers)) else "(None)"
+
+        def _idx_from_choice(val: str) -> int:
+            if not val or val == "(None)":
+                return -1
+            m = re.match(r"^\[(\d+)\]", val.strip())
+            return (int(m.group(1)) - 1) if m else -1
+
+        grid = tk.Frame(db, bg=SURFACE)
+        grid.pack(fill="x", pady=(0, 10))
+        grid.columnconfigure(1, weight=1)
+        grid.columnconfigure(3, weight=1)
+
+        field_specs = [
+            ("date", "DATE COLUMN *:", 0, 0),
+            ("desc", "DESCRIPTION / PAYEE *:", 0, 2),
+            ("amount", "AMOUNT (SINGLE SIGNED):", 1, 0),
+            ("currency", "CURRENCY (USD/EUR):", 1, 2),
+            ("debit", "DEBIT / OUTFLOW:", 2, 0),
+            ("credit", "CREDIT / INFLOW:", 2, 2),
+            ("cat_code", "CATEGORY CODE:", 3, 0),
+            ("cat_name", "CATEGORY NAME:", 3, 2),
+            ("action", "ACTION / TYPE:", 4, 0),
+        ]
+        dds: dict[str, RoundedDropdown] = {}
+        for fkey, flbl, r_i, c_i in field_specs:
+            tk.Label(grid, text=flbl, bg=SURFACE, fg=FG, font=self._font(-2, bold=True)).grid(
+                row=r_i, column=c_i, sticky="w", padx=(0 if c_i == 0 else 14, 6), pady=5
+            )
+            dd = self._dropdown(grid, choices, width=24)
+            dd.set(_choice_for(int(det.get(fkey, -1))))
+            dd.grid(row=r_i, column=c_i + 1, sticky="ew", pady=5)
+            dds[fkey] = dd
+
+        has_hdr_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(
+            db,
+            text="First row contains column headers (skip row 1 on import)",
+            variable=has_hdr_var,
+            bg=SURFACE,
+            fg=MUTED,
+            selectcolor=BG,
+            activebackground=SURFACE,
+            activeforeground=FG,
+            font=self._font(-1),
+        ).pack(anchor="w", pady=(0, 10))
+
+        result: dict[str, Any] = {"map": None}
+
+        def apply_map() -> None:
+            m = {k: _idx_from_choice(dd.get()) for k, dd in dds.items()}
+            m["type"] = m.get("action", -1)
+            m["start_row"] = 1 if has_hdr_var.get() else 0
+            if m["date"] == -1:
+                self._error("Date Required", "Please select the Date column.", parent=dlg)
+                return
+            if m["desc"] == -1:
+                self._error("Description Required", "Please select the Description / Payee column.", parent=dlg)
+                return
+            if m["amount"] == -1 and m["debit"] == -1 and m["credit"] == -1:
+                self._error("Amount Required", "Please select an Amount column, or Debit/Credit columns.", parent=dlg)
+                return
+            result["map"] = m
+            dlg.destroy()
+
+        bf = tk.Frame(db, bg=SURFACE)
+        bf.pack(fill="x")
+        self._btn(bf, "Use This Mapping", apply_map, primary=True, small=True).pack(side="left", padx=(0, 8))
+        self._btn(bf, "Cancel", dlg.destroy, small=True).pack(side="right")
+
+        dlg.wait_window()
+        return result["map"]
+
     def _import_single_statement_file(
         self,
         file_path: Path,
@@ -8591,58 +9298,120 @@ class ClearBudgetDesktopApp:
                 parent=parent,
             )
             return
-        rows = parse_bank_statement_file(
-            file_path,
-            self.data["rules"],
-            self.data["categories"],
-            self.data["transactions"],
-            is_credit_card=bool(target_card),
-            target_card_id=target_card["id"] if target_card else "",
-            target_bank_id=target_bank["id"] if target_bank else "",
-        )
-        if not rows:
-            self._info("No Rows Found", "Could not find recognizable Date, Business, and Amount rows in this file.", parent=parent)
-            return
 
-        correlate_rows = [r for r in rows if not r["isDuplicate"] and r.get("correlatesInterimTxId")]
-        new_rows = [r for r in rows if not r["isDuplicate"] and not r.get("correlatesInterimTxId")]
-        relink_rows = []
-        for r in rows:
-            if not r["isDuplicate"] or not r.get("matchedTxId"):
-                continue
-            if target_card and r.get("matchedCardId") != target_card["id"]:
-                relink_rows.append(r)
-            elif target_bank and (r.get("matchedBankId") != target_bank["id"] or r.get("matchedCardId")):
-                relink_rows.append(r)
+        is_csv = file_path.suffix.lower() not in (".ofx", ".qfx")
+        col_map: dict[str, int] | None = None
+        if is_csv:
+            hdr_info = inspect_csv_headers(file_path)
+            if hdr_info.get("needsMapping"):
+                col_map = self._open_csv_column_mapper_dialog(file_path, parent=parent)
+                if col_map is None:
+                    return
 
-        dups_skipped = len(rows) - len(new_rows) - len(correlate_rows) - len(relink_rows)
-        if not new_rows and not correlate_rows and not relink_rows:
-            self._info("Already Imported", f"All {len(rows)} rows in {Path(fpath).name} are already loaded.", parent=parent)
-            return
+        while True:
+            rows = parse_bank_statement_file(
+                file_path,
+                self.data["rules"],
+                self.data["categories"],
+                self.data["transactions"],
+                is_credit_card=bool(target_card),
+                target_card_id=target_card["id"] if target_card else "",
+                target_bank_id=target_bank["id"] if target_bank else "",
+                column_map=col_map,
+            )
+            if not rows:
+                if is_csv and self._ask_yesno(
+                    "No Rows Found",
+                    "Could not auto-detect Date, Description, and Amount rows in this CSV.\n\n"
+                    "Would you like to map the columns manually?",
+                    parent=parent,
+                ):
+                    col_map = self._open_csv_column_mapper_dialog(file_path, parent=parent, initial_map=col_map)
+                    if col_map is None:
+                        return
+                    continue
+                self._info("No Rows Found", "Could not find recognizable Date, Business, and Amount rows in this file.", parent=parent)
+                return
 
-        sym = self._sym()
-        preview_src = correlate_rows + new_rows + relink_rows
-        sample_lines = []
-        for r in preview_src[:3]:
-            sgn = "+" if r["type"] == "income" else "-"
-            tag = " [Verifies Interim ✓]" if r.get("correlatesInterimTxId") else ""
-            sample_lines.append(f"  {r['date']} · {r['merchant'][:28]} ({sgn}{format_money(r['amount'], sym)}){tag}")
-        corr_line = f"• {len(correlate_rows)} Interim Expense(s) matched & will be VERIFIED ✓\n" if correlate_rows else ""
-        relink_line = f"• {len(relink_rows)} previously imported entries will be linked here\n" if relink_rows else ""
-        if not self._ask_yesno(
-            "Confirm Statement Import",
-            f"File: {Path(fpath).name}\n\n"
-            f"• {len(new_rows)} new entries ready to import\n"
-            f"{corr_line}{relink_line}"
-            f"• {dups_skipped} duplicates skipped\n\n"
-            f"Preview:\n" + "\n".join(sample_lines) + "\n\nProceed now?",
-            parent=parent,
-        ):
-            return
+            tx_by_id = {t["id"]: t for t in self.data["transactions"]}
+            correlate_rows = [r for r in rows if not r["isDuplicate"] and r.get("correlatesInterimTxId")]
+            new_rows = [r for r in rows if not r["isDuplicate"] and not r.get("correlatesInterimTxId")]
+            relink_rows = []
+            for r in rows:
+                if not r["isDuplicate"] or not r.get("matchedTxId"):
+                    continue
+                matched_tx = tx_by_id.get(r["matchedTxId"])
+                needs_account_relink = (
+                    (target_card and r.get("matchedCardId") != target_card["id"])
+                    or (target_bank and (r.get("matchedBankId") != target_bank["id"] or r.get("matchedCardId")))
+                )
+                needs_code_update = bool(
+                    matched_tx
+                    and r.get("hasExplicitCategory")
+                    and (
+                        matched_tx.get("categoryId") != r["categoryId"]
+                        or (r.get("incomeKind") and matched_tx.get("incomeKind") != r["incomeKind"])
+                        or (r.get("currency") and matched_tx.get("currency") != r["currency"])
+                    )
+                )
+                if needs_account_relink or needs_code_update:
+                    relink_rows.append(r)
+
+            dups_skipped = len(rows) - len(new_rows) - len(correlate_rows) - len(relink_rows)
+            if not new_rows and not correlate_rows and not relink_rows:
+                self._info("Already Imported", f"All {len(rows)} rows in {Path(fpath).name} are already loaded.", parent=parent)
+                return
+
+            sym = self._sym()
+            preview_src = correlate_rows + new_rows + relink_rows
+            sample_lines = []
+            for r in preview_src[:3]:
+                sgn = "+" if r["type"] == "income" else "-"
+                r_sym = symbol_from_currency_code(r["currency"]) if r.get("currency") else sym
+                tag = " [Verifies Interim ✓]" if r.get("correlatesInterimTxId") else ""
+                sample_lines.append(f"  {r['date']} · {r['merchant'][:28]} ({sgn}{format_money(r['amount'], r_sym)}){tag}")
+            corr_line = f"• {len(correlate_rows)} Interim Expense(s) matched & will be VERIFIED ✓\n" if correlate_rows else ""
+            relink_line = f"• {len(relink_rows)} existing entries will be updated (category/account/currency)\n" if relink_rows else ""
+
+            msg = (
+                f"File: {Path(fpath).name}\n\n"
+                f"• {len(new_rows)} new entries ready to import\n"
+                f"{corr_line}{relink_line}"
+                f"• {dups_skipped} duplicates skipped\n\n"
+                f"Preview:\n" + "\n".join(sample_lines) + "\n\nProceed now?"
+            )
+            if is_csv and "_ask_yesno" not in self.__dict__:
+                cdlg, c_out = self._create_themed_dialog("Confirm Statement Import", 520, 310, modal=True)
+                cb = tk.Frame(c_out, bg=SURFACE)
+                cb.pack(fill="both", expand=True, padx=16, pady=14)
+                tk.Label(cb, text=msg, bg=SURFACE, fg=FG, font=self._font(-1), justify="left", anchor="w").pack(fill="both", expand=True)
+                choice = {"act": "cancel"}
+
+                def _pick(a: str) -> None:
+                    choice["act"] = a
+                    cdlg.destroy()
+
+                bf = tk.Frame(cb, bg=SURFACE)
+                bf.pack(fill="x", pady=(10, 0))
+                self._btn(bf, "Import Now", lambda: _pick("import"), primary=True, small=True).pack(side="left", padx=(0, 8))
+                self._btn(bf, "Map Columns...", lambda: _pick("map"), small=True).pack(side="left", padx=(0, 8))
+                self._btn(bf, "Cancel", lambda: _pick("cancel"), small=True).pack(side="right")
+                cdlg.wait_window()
+                if choice["act"] == "map":
+                    new_map = self._open_csv_column_mapper_dialog(file_path, parent=parent, initial_map=col_map)
+                    if new_map is not None:
+                        col_map = new_map
+                    continue
+                if choice["act"] != "import":
+                    return
+                break
+            else:
+                if not self._ask_yesno("Confirm Statement Import", msg, parent=parent):
+                    return
+                break
 
         now = now_ms()
         dev_id = self.data["settings"]["deviceId"]
-        tx_by_id = {t["id"]: t for t in self.data["transactions"]}
         verified_count = 0
         for r in correlate_rows:
             tx = tx_by_id.get(r["correlatesInterimTxId"])
@@ -8671,6 +9440,14 @@ class ClearBudgetDesktopApp:
             tx_type = "card_payment" if (target_card and r["type"] == "income") else r["type"]
             tx["type"] = tx_type
             tx["categoryId"] = r["categoryId"]
+            if r.get("incomeKind"):
+                tx["incomeKind"] = r["incomeKind"]
+            if r.get("currency"):
+                tx["currency"] = r["currency"]
+            if r.get("paymentMethod"):
+                tx["paymentMethod"] = r["paymentMethod"]
+            elif target_bank and str(target_bank.get("accountType") or "") == "Debit":
+                tx["paymentMethod"] = "debit"
             tx["creditCardId"] = target_card["id"] if target_card else ""
             tx["bankId"] = target_bank["id"] if target_bank else ""
             tx["verificationStatus"] = "verified"
@@ -8678,26 +9455,32 @@ class ClearBudgetDesktopApp:
 
         for r in new_rows:
             tx_type = "card_payment" if (target_card and r["type"] == "income") else r["type"]
-            self.data["transactions"].insert(
-                0,
-                {
-                    "id": generate_id("tx"),
-                    "date": r["date"],
-                    "merchant": r["merchant"],
-                    "amount": r["amount"],
-                    "type": tx_type,
-                    "categoryId": r["categoryId"],
-                    "creditCardId": target_card["id"] if target_card else "",
-                    "bankId": target_bank["id"] if target_bank else "",
-                    "verificationStatus": "verified",
-                    "paidByMemberId": "member_primary",
-                    "splitMode": "personal",
-                    "note": f"Imported from {Path(fpath).name}",
-                    "importHash": r["importHash"],
-                    "updatedAt": now,
-                    "deviceId": dev_id,
-                },
-            )
+            new_tx: dict[str, Any] = {
+                "id": generate_id("tx"),
+                "date": r["date"],
+                "merchant": r["merchant"],
+                "amount": r["amount"],
+                "type": tx_type,
+                "categoryId": r["categoryId"],
+                "creditCardId": target_card["id"] if target_card else "",
+                "bankId": target_bank["id"] if target_bank else "",
+                "verificationStatus": "verified",
+                "paidByMemberId": "member_primary",
+                "splitMode": "personal",
+                "note": f"Imported from {Path(fpath).name}",
+                "importHash": r["importHash"],
+                "updatedAt": now,
+                "deviceId": dev_id,
+            }
+            if r.get("incomeKind"):
+                new_tx["incomeKind"] = r["incomeKind"]
+            if r.get("currency"):
+                new_tx["currency"] = r["currency"]
+            if r.get("paymentMethod"):
+                new_tx["paymentMethod"] = r["paymentMethod"]
+            elif target_bank and str(target_bank.get("accountType") or "") == "Debit":
+                new_tx["paymentMethod"] = "debit"
+            self.data["transactions"].insert(0, new_tx)
         if target_bank is not None:
             target_bank["lastImportedAt"] = today_iso()
             target_bank["updatedAt"] = now
@@ -8722,19 +9505,24 @@ class ClearBudgetDesktopApp:
         tx = next((t for t in self.data["transactions"] if t["id"] == sel[0]), None)
         if not tx:
             return
+        acodes = get_category_account_codes(self.data)
         cats = sorted(
             [c for c in self.data["categories"] if not c.get("deletedAt") and c["kind"] == ("income" if tx["type"] == "income" else "expense")],
-            key=lambda c: str(c["name"]).lower(),
+            key=lambda c: (int(acodes.get(c["id"], "9999")), str(c["name"]).lower()),
         )
         if not cats:
             return
-        win, outer = self._create_themed_dialog("Recategorize Entry", 420, 220, parent=parent)
+        win, outer = self._create_themed_dialog("Recategorize Entry", 440, 230, parent=parent)
         body = tk.Frame(outer, bg=SURFACE)
         body.pack(fill="both", expand=True, padx=14, pady=12)
         tk.Label(body, text=f"Category for '{tx['merchant']}':", bg=SURFACE, fg=FG, font=self._font(0, bold=True)).pack(anchor="w", pady=(0, 8))
-        cat_names = [c["name"] for c in cats]
+        cat_by_disp = {
+            (f"{acodes[c['id']]}  {c['name']}" if c["id"] in acodes else c["name"]): c
+            for c in cats
+        }
+        cat_names = list(cat_by_disp.keys())
         chosen_v = tk.StringVar(value=cat_names[0])
-        self._dropdown(body, chosen_v, cat_names, width=30).pack(fill="x", pady=(0, 10))
+        self._dropdown(body, chosen_v, cat_names, width=32).pack(fill="x", pady=(0, 10))
         learn_v = tk.BooleanVar(value=True)
         tk.Checkbutton(
             body, text="Remember this category for future imports", variable=learn_v,
@@ -8742,7 +9530,7 @@ class ClearBudgetDesktopApp:
         ).pack(anchor="w", pady=(0, 12))
 
         def apply_cat() -> None:
-            chosen = next((c for c in cats if c["name"] == chosen_v.get()), cats[0])
+            chosen = cat_by_disp.get(chosen_v.get(), cats[0])
             now = now_ms()
             tx["categoryId"] = chosen["id"]
             tx["updatedAt"] = now

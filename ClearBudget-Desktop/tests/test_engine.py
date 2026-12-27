@@ -598,7 +598,10 @@ def test_desktop_gui_startup_smoke(tmp_path: Path, monkeypatch) -> None:
         )
         app.open_enter_expense_dialog()
         root.update_idletasks()
-        reg_vals = set(app._expense_type_drop._values)
+        import re as _re
+        reg_raw = list(app._expense_type_drop._values)
+        assert all(_re.match(r"^\d{4}\s+", v) for v in reg_raw)
+        reg_vals = {_re.sub(r"^\d{4}\s+", "", v) for v in reg_raw}
         for expected_reg in (
             "Groceries",
             "Cash Advances / Withdrawals",
@@ -638,7 +641,9 @@ def test_desktop_gui_startup_smoke(tmp_path: Path, monkeypatch) -> None:
         assert "Mortgage/Rent" not in reg_vals
 
         app._expense_mode_setter("fixed")
-        fix_vals = set(app._expense_type_drop._values)
+        fix_raw = list(app._expense_type_drop._values)
+        assert all(_re.match(r"^\d{4}\s+", v) for v in fix_raw)
+        fix_vals = {_re.sub(r"^\d{4}\s+", "", v) for v in fix_raw}
         for expected_fx in (
             "Mortgage/Rent",
             "Car Loan/Lease",
@@ -1672,7 +1677,18 @@ def test_four_cash_categories_individual_brokerage_ira_stock_trades_and_budget_d
     assert bal["cashInIraTotal"] == 2500.0
 
     # Verify Budget Sheet keeps Brokerage & IRA Stock Purchases AND Stock Sales completely separate
+    # AND assigns Chart of Accounts numbers (1000/1010/1020..., 2000/2010..., 3100/3110...)
     pnl = compute_budget_pnl_sheet(data, period_mode="monthly", month_key="2026-12")
+    assert pnl["incomeCategoryRows"][0]["accountCode"] == "1010"
+    assert pnl["incomeCategoryRows"][1]["accountCode"] == "1020"
+    assert pnl["fixedExpenseRows"][0]["accountCode"] == "2010"
+    assert pnl["regularExpenseGroups"][0]["groupCode"] == "3100"
+    assert pnl["regularExpenseGroups"][0]["rows"][0]["accountCode"] == "3110"
+    assert pnl["regularExpenseGroups"][0]["rows"][1]["accountCode"] == "3120"
+    grp_codes = {g["groupKey"]: g["groupCode"] for g in pnl["regularExpenseGroups"]}
+    assert grp_codes == {"general": "3100", "taxes": "3300", "insurance": "3500", "home": "3700", "vehicle": "3900"}
+    all_codes = [r["accountCode"] for g in pnl["regularExpenseGroups"] for r in g["rows"]]
+    assert len(all_codes) == len(set(all_codes))  # Zero duplicate account codes across all groups!
     inc_map = {r["name"]: r["actual"] for r in pnl["incomeCategoryRows"]}
     assert inc_map["Stock Sales (Brokerage)"] == 250.0
     assert inc_map["Stock Sales (IRA)"] == 300.0
@@ -1763,6 +1779,197 @@ def test_four_cash_categories_individual_brokerage_ira_stock_trades_and_budget_d
     healed_brok = [c for c in old_vault["categories"] if not c.get("deletedAt") and c["id"] == "cat_stock_purchases_brokerage"]
     assert len(healed_brok) == 1
     assert healed_brok[0]["monthlyBudget"] == 350.0
+
+
+def test_brokerage_debit_csv_apostrophe_codes_and_currency(tmp_path: Path) -> None:
+    """Brokerage Debit CSVs with leading apostrophes ('-$53.85), 'as of' dates, Category Code/Category, and USD symbol parse cleanly."""
+    data = create_empty_data("Home Desktop")
+    # Simulate custom 3750 Tools/Equipment category under 3700 HOME
+    data["categories"].append(
+        {
+            "id": "cat_tools_custom",
+            "name": "Tools/Equipment",
+            "emoji": "🔧",
+            "color": "#10b981",
+            "monthlyBudget": 0.0,
+            "kind": "expense",
+            "isFixedCost": False,
+            "budgetGroup": "home",
+            "updatedAt": 1,
+            "deviceId": data["settings"]["deviceId"],
+        }
+    )
+    debit_csv = tmp_path / "sample_debit.csv"
+    debit_csv.write_text(
+        '"Date","Action","Symbol","Description","Category Code","Category","Amt"\n'
+        '"11/18/2026 as of 11/16/2026","Visa Purchase","","SAMPLE GROCERY MART","3130","Grocery","\'-$44.37"\n'
+        '"08/03/2026 as of 07/31/2026","Visa Purchase","","SAMPLE HARDWARE STORE","3750","Tools","\'-$204.66"\n'
+        '"10/02/2026 as of 09/30/2026","Visa Credit","","SAMPLE SERVICE FEE REFUND","3200","Fees","\'$24.83"\n'
+        '"11/20/2026 as of 11/18/2026","Visa Purchase","","SAMPLE CORNER SHOP","3240","Misc","-$5.68"\n'
+        '"11/03/2026 as of 11/01/2026","Visa Purchase","","SAMPLE STORAGE UNIT","2010","Mortgage/Rent","-$100.00"\n'
+        '"07/16/2026 as of 07/14/2026","Visa Purchase","","SAMPLE AUTO SHOP","3930","Veh Maint","-$71.54"\n',
+        encoding="utf-8",
+    )
+    rows = parse_bank_statement_file(
+        debit_csv, data["rules"], data["categories"], data["transactions"], is_credit_card=False
+    )
+    assert len(rows) == 6
+    by_desc = {r["merchant"]: r for r in rows}
+
+    assert by_desc["SAMPLE GROCERY MART"]["date"] == "2026-11-18"
+    assert by_desc["SAMPLE GROCERY MART"]["amount"] == 44.37
+    assert by_desc["SAMPLE GROCERY MART"]["type"] == "expense"
+    assert by_desc["SAMPLE GROCERY MART"]["categoryId"] == "cat_groceries"
+    assert by_desc["SAMPLE GROCERY MART"]["currency"] == "USD"
+    assert by_desc["SAMPLE GROCERY MART"]["paymentMethod"] == "debit"
+
+    assert by_desc["SAMPLE HARDWARE STORE"]["amount"] == 204.66
+    assert by_desc["SAMPLE HARDWARE STORE"]["categoryId"] == "cat_tools_custom"
+
+    assert by_desc["SAMPLE SERVICE FEE REFUND"]["amount"] == 24.83
+    assert by_desc["SAMPLE SERVICE FEE REFUND"]["type"] == "income"
+    assert by_desc["SAMPLE SERVICE FEE REFUND"]["categoryId"] == "cat_fees"
+
+    assert by_desc["SAMPLE CORNER SHOP"]["categoryId"] == "cat_other"
+    assert by_desc["SAMPLE STORAGE UNIT"]["categoryId"] == "cat_housing"
+    assert by_desc["SAMPLE AUTO SHOP"]["categoryId"] == "cat_vehicle_maint"
+
+    # Also verify 1000-series Income Codes (1030 Interest/Dividends, 1050 Stock Sales Brokerage, 1070 Refunds)
+    inc_csv = tmp_path / "sample_income.csv"
+    inc_csv.write_text(
+        '"Date","Action","Description","Category Code","Category","Currency","Amount"\n'
+        '"10/05/2026","Cash Dividend","ACME ETF DIVIDEND","1030","Interest / Dividends","USD","50.00"\n'
+        '"10/29/2026","Sell","ACME CORP STOCK","1050","Stock Sales (Brokerage)","USD","1500.00"\n'
+        '"10/28/2026","Funds Received","TAX REFUND CHECK","1070","Refunds","USD","800.00"\n',
+        encoding="utf-8",
+    )
+    irows = parse_bank_statement_file(inc_csv, data["rules"], data["categories"], data["transactions"])
+    iby = {r["merchant"]: r for r in irows}
+    assert iby["ACME ETF DIVIDEND"]["incomeKind"] == "Interest / Dividends"
+    assert iby["ACME CORP STOCK"]["categoryId"] == "cat_income_stock_brokerage"
+    assert iby["ACME CORP STOCK"]["incomeKind"] == "Stock Sales (Brokerage)"
+    assert iby["TAX REFUND CHECK"]["incomeKind"] == "Refunds"
+
+
+def test_net_worth_computation() -> None:
+    """Net Worth sums liquid cash/bank/brokerage/IRA + stocks + USD/EUR other assets minus CC debt & other liabilities."""
+    from clearbudget_app.engine import compute_net_worth
+
+    data = create_empty_data("Home Desktop")
+    dev_id = data["settings"]["deviceId"]
+    data["settings"]["fxEurToUsd"] = 1.08
+    data["settings"]["brokerageStocksApprox"] = 100000.0
+    data["settings"]["iraStocksApprox"] = 50000.0
+    data["banks"].extend(
+        [
+            {"id": "b_chk", "accountType": "Checking", "name": "Example Bank", "last4": "1111", "currency": "USD", "anchorBalance": 2000.0, "updatedAt": 1, "deviceId": dev_id},
+            {"id": "b_brok", "accountType": "Brokerage", "name": "Example Brokerage", "last4": "2222", "currency": "USD", "anchorBalance": 5000.0, "updatedAt": 1, "deviceId": dev_id},
+        ]
+    )
+    data["creditCards"].append(
+        {"id": "cc_1", "name": "Example Card", "last4": "1234", "carryoverBalance": 500.0, "closingDate": "2026-12-20", "cycleDays": 30, "updatedAt": 1, "deviceId": dev_id}
+    )
+    data["settings"]["otherAssets"] = [
+        {"id": "nw_1", "name": "Vehicle A", "value": 7500.0, "currency": "USD", "note": "Sedan"},
+        {"id": "nw_2", "name": "Vehicle B", "value": 18000.0, "currency": "EUR", "note": "SUV"},
+    ]
+    data["settings"]["otherLiabilities"] = [
+        {"id": "nw_3", "name": "Small Loan", "value": 1000.0, "currency": "USD", "note": ""},
+    ]
+    nw = compute_net_worth(data)
+    assert nw["liquidAssetsUsd"] == 7000.0
+    assert nw["investmentAssetsUsd"] == 150000.0
+    assert nw["otherAssetsUsd"] == 26940.0  # 7500 + 18000 * 1.08
+    assert nw["totalAssetsUsd"] == 183940.0
+    assert nw["ccDebtUsd"] == 500.0
+    assert nw["otherLiabilitiesUsd"] == 1000.0
+    assert nw["totalLiabilitiesUsd"] == 1500.0
+    assert nw["netWorthUsd"] == 182440.0
+
+
+def test_period_comparison_yoy_qoq_mom() -> None:
+    """Mo/Mo, Qt/Qt, and Yr/Yr comparisons compute exact deltas vs previous 2 years and export to CSV."""
+    from clearbudget_app.engine import compute_period_comparison, export_period_comparison_csv
+
+    data = create_empty_data("Home Desktop")
+    dev_id = data["settings"]["deviceId"]
+    data["transactions"].extend(
+        [
+            # 2025 Q1 / Jan
+            {"id": "t25_i", "date": "2025-01-15", "merchant": "Pension", "amount": 1300.0, "type": "income", "incomeKind": "Social Security / Pension", "categoryId": "cat_income_other", "currency": "USD", "updatedAt": 1, "deviceId": dev_id},
+            {"id": "t25_g", "date": "2025-01-20", "merchant": "Grocery Store A", "amount": 200.0, "type": "expense", "categoryId": "cat_groceries", "currency": "USD", "updatedAt": 2, "deviceId": dev_id},
+            # 2026 Q1 / Jan & Mar
+            {"id": "t26_i", "date": "2026-01-15", "merchant": "Pension", "amount": 1400.0, "type": "income", "incomeKind": "Social Security / Pension", "categoryId": "cat_income_other", "currency": "USD", "updatedAt": 3, "deviceId": dev_id},
+            {"id": "t26_g1", "date": "2026-01-20", "merchant": "Grocery Store A", "amount": 250.0, "type": "expense", "categoryId": "cat_groceries", "currency": "USD", "updatedAt": 4, "deviceId": dev_id},
+            {"id": "t26_g2", "date": "2026-03-10", "merchant": "Grocery Store B", "amount": 150.0, "type": "expense", "categoryId": "cat_groceries", "currency": "USD", "updatedAt": 5, "deviceId": dev_id},
+            # 2027 Q1 / Jan
+            {"id": "t27_i", "date": "2027-01-15", "merchant": "Pension", "amount": 1500.0, "type": "income", "incomeKind": "Social Security / Pension", "categoryId": "cat_income_other", "currency": "USD", "updatedAt": 6, "deviceId": dev_id},
+            {"id": "t27_g", "date": "2027-01-20", "merchant": "Grocery Store A", "amount": 200.0, "type": "expense", "categoryId": "cat_groceries", "currency": "USD", "updatedAt": 7, "deviceId": dev_id},
+        ]
+    )
+
+    # Mo/Mo: Jan 2027 vs Jan 2026 vs Jan 2025
+    mom = compute_period_comparison(data, mode="monthly", year=2027, month=1)
+    assert mom["labels"] == ["Jan 2027", "Jan 2026", "Jan 2025"]
+    assert mom["totals"]["income"]["cur"] == 1500.0
+    assert mom["totals"]["income"]["prev1"] == 1400.0
+    assert mom["totals"]["income"]["prev2"] == 1300.0
+    assert mom["totals"]["expense"]["cur"] == 200.0
+    assert mom["totals"]["expense"]["prev1"] == 250.0
+    assert mom["totals"]["expense"]["delta"] == -50.0  # Spent $50 less!
+
+    # Qt/Qt: Q1 2027 vs Q1 2026 vs Q1 2025
+    qoq = compute_period_comparison(data, mode="quarterly", year=2027, quarter=1)
+    assert qoq["labels"] == ["Q1 2027", "Q1 2026", "Q1 2025"]
+    assert qoq["totals"]["expense"]["prev1"] == 400.0  # Jan 250 + Mar 150
+
+    # Yr/Yr: 2027 vs 2026 vs 2025
+    yoy = compute_period_comparison(data, mode="annual", year=2027)
+    assert yoy["labels"] == ["2027", "2026", "2025"]
+    assert yoy["totals"]["net"]["cur"] == 1300.0
+    assert yoy["totals"]["net"]["prev1"] == 1000.0
+    assert yoy["totals"]["net"]["prev2"] == 1100.0
+
+    csv_text = export_period_comparison_csv(mom)
+    assert "Jan 2027" in csv_text and "Jan 2026" in csv_text and "Jan 2025" in csv_text
+    assert "3130" in csv_text and "Groceries" in csv_text
+
+
+def test_csv_inspect_and_custom_column_map(tmp_path: Path) -> None:
+    """Oddball CSV headers trigger needsMapping=True and parse cleanly via custom column_map."""
+    from clearbudget_app.engine import inspect_csv_headers
+
+    data = create_empty_data("Home Desktop")
+    weird_csv = tmp_path / "weird_bank.csv"
+    weird_csv.write_text(
+        "ColA,ColB,OutVal,InVal,AcctNum,CurTag\n"
+        "2026-11-10,Sample Market,45.50,,3130,EUR\n"
+        "2026-11-12,Dividend Payout,,120.00,1030,USD\n",
+        encoding="utf-8",
+    )
+    info = inspect_csv_headers(weird_csv)
+    assert info["needsMapping"] is True
+    assert len(info["headers"]) == 6
+    assert len(info["sampleRows"]) == 2
+
+    cmap = {"date": 0, "desc": 1, "amount": -1, "debit": 2, "credit": 3, "cat_code": 4, "currency": 5, "start_row": 1}
+    rows = parse_bank_statement_file(
+        weird_csv, data["rules"], data["categories"], data["transactions"], column_map=cmap
+    )
+    assert len(rows) == 2
+    by_m = {r["merchant"]: r for r in rows}
+    assert by_m["Sample Market"]["amount"] == 45.50
+    assert by_m["Sample Market"]["type"] == "expense"
+    assert by_m["Sample Market"]["categoryId"] == "cat_groceries"
+    assert by_m["Sample Market"]["currency"] == "EUR"
+    assert by_m["Dividend Payout"]["amount"] == 120.00
+    assert by_m["Dividend Payout"]["type"] == "income"
+    assert by_m["Dividend Payout"]["incomeKind"] == "Interest / Dividends"
+    assert by_m["Dividend Payout"]["currency"] == "USD"
+
+
+
+
 
 
 

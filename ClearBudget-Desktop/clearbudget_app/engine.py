@@ -1502,11 +1502,11 @@ def _normalize_date(raw: str) -> str | None:
 
 
 def _parse_amount(raw: str) -> float | None:
-    s = raw.strip().strip("\"'")
+    s = raw.strip().strip("\"'").lstrip("'’`").strip()
     if not s:
         return None
     neg_paren = s.startswith("(") and s.endswith(")")
-    s = re.sub(r"[()$€£¥\s]", "", s)
+    s = re.sub(r"[()$€£¥'’`\s]", "", s)
     if re.match(r"^-?\d{1,3}(\.\d{3})*,\d{1,2}$", s):
         s = s.replace(".", "").replace(",", ".")
     elif re.match(r"^-?\d+,\d{1,2}$", s):
@@ -1518,6 +1518,134 @@ def _parse_amount(raw: str) -> float | None:
         return -abs(val) if neg_paren else val
     except ValueError:
         return None
+
+
+def _detect_currency_from_raw(raw_amt: str, raw_cur: str = "") -> str:
+    """Detects 'USD' or 'EUR' from an explicit Currency cell or a $/€ symbol in the Amount string."""
+    c = str(raw_cur or "").strip().upper()
+    if c in ("USD", "$", "US$"):
+        return "USD"
+    if c in ("EUR", "€", "EURO", "EUROS"):
+        return "EUR"
+    a = str(raw_amt or "")
+    if "€" in a:
+        return "EUR"
+    if "$" in a:
+        return "USD"
+    return ""
+
+
+def _resolve_csv_income_kind(code_raw: str, name_raw: str) -> tuple[str, str] | None:
+    """
+    Maps 1000-series Income Category Codes (1010-1090) or income category names
+    to (categoryId, incomeKind) so imported CSV income lands on the exact Budget Sheet row.
+    """
+    code_clean = re.sub(r"[^0-9]", "", str(code_raw or "").strip())
+    name_clean = str(name_raw or "").strip().lower()
+    by_code: dict[str, tuple[str, str]] = {
+        "1010": ("cat_income_salary", "Pay / Salary"),
+        "1020": ("cat_income_other", "Social Security / Pension"),
+        "1030": ("cat_income_other", "Interest / Dividends"),
+        "1040": ("cat_income_other", "Rent Received"),
+        "1050": ("cat_income_stock_brokerage", "Stock Sales (Brokerage)"),
+        "1060": ("cat_income_stock_ira", "Stock Sales (IRA)"),
+        "1070": ("cat_income_other", "Refunds"),
+        "1080": ("cat_income_other", "Item Sold"),
+        "1090": ("cat_income_other", "Other Income"),
+    }
+    if code_clean in by_code:
+        return by_code[code_clean]
+    if name_clean:
+        if "stock sale" in name_clean and "ira" in name_clean:
+            return ("cat_income_stock_ira", "Stock Sales (IRA)")
+        if "stock sale" in name_clean:
+            return ("cat_income_stock_brokerage", "Stock Sales (Brokerage)")
+        if "dividend" in name_clean or "interest" in name_clean:
+            return ("cat_income_other", "Interest / Dividends")
+        if "refund" in name_clean:
+            return ("cat_income_other", "Refunds")
+        if "social security" in name_clean or "pension" in name_clean:
+            return ("cat_income_other", "Social Security / Pension")
+        if "rent" in name_clean and "mortgage" not in name_clean:
+            return ("cat_income_other", "Rent Received")
+        if name_clean in ("pay", "salary", "pay / salary", "salary & paycheck"):
+            return ("cat_income_salary", "Pay / Salary")
+    return None
+
+
+def _resolve_csv_category(
+    code_raw: str,
+    name_raw: str,
+    categories: list[dict[str, Any]],
+    code_to_cat_id: dict[str, str],
+    tx_type: str,
+) -> str | None:
+    """Resolves a CSV Category Code and/or Category Name column to an active ClearBudget categoryId."""
+    active_cats = [c for c in categories if not c.get("deletedAt")]
+    if tx_type == "income":
+        # Refunds / credits on debit statements can keep expense category if explicitly coded,
+        # or resolve to an income category if matched by 1000-series code.
+        pass
+
+    # 1. Try exact 4-digit code lookup (e.g. "3130", "3750", "2010")
+    code_clean = re.sub(r"[^0-9]", "", str(code_raw or "").strip())
+    name_clean = str(name_raw or "").strip().lower()
+
+    # Cross-check by Category Name first if BOTH code and name are present and name is an exact/alias match
+    # (prevents mismatch if e.g. Misc is 3210 in default vault vs 3240 in a customized vault).
+    name_aliases: dict[str, tuple[str, ...]] = {
+        "grocery": ("groceries", "grocery"),
+        "groceries": ("groceries", "grocery"),
+        "meals/restaurant": ("restaurants/meals", "dining", "meals"),
+        "restaurants/meals": ("restaurants/meals", "dining", "meals"),
+        "medications": ("medications / prescriptions", "medications", "pharmacy"),
+        "veh maint": ("vehicle general repairs", "vehicle maint", "auto repair"),
+        "gas": ("fuel", "gas"),
+        "fuel": ("fuel", "gas"),
+        "vehicle insurance": ("vehicle(s) insurance", "vehicle insurance"),
+        "tools": ("tools/equipment", "tools and equipment", "tools", "home supplies"),
+        "tools/equipment": ("tools/equipment", "tools and equipment", "tools", "home supplies"),
+        "mortgage/rent": ("mortgage/rent", "rent", "mortgage"),
+        "fees": ("fees",),
+        "misc": ("misc", "other"),
+    }
+
+    def match_by_name(n_low: str) -> str | None:
+        if not n_low:
+            return None
+        # Exact case-insensitive match
+        for c in active_cats:
+            if str(c.get("name") or "").strip().lower() == n_low:
+                return c["id"]
+        # Alias match
+        targets = name_aliases.get(n_low, ())
+        for t in targets:
+            for c in active_cats:
+                cn = str(c.get("name") or "").strip().lower()
+                if cn == t or t in cn:
+                    return c["id"]
+        # Substring fallback
+        for c in active_cats:
+            cn = str(c.get("name") or "").strip().lower()
+            if n_low in cn or cn in n_low:
+                return c["id"]
+        return None
+
+    if code_clean and code_clean in code_to_cat_id:
+        cid_by_code = code_to_cat_id[code_clean]
+        if name_clean:
+            cid_by_name = match_by_name(name_clean)
+            if cid_by_name and cid_by_name != cid_by_code:
+                # If the user's vault has a different code order (e.g. Misc = 3210 vs 3240),
+                # trust the explicit category name match when they disagree!
+                return cid_by_name
+        return cid_by_code
+
+    if name_clean:
+        cid_by_name = match_by_name(name_clean)
+        if cid_by_name:
+            return cid_by_name
+    return None
 
 
 def _merchant_tokens(name: str) -> set[str]:
@@ -1610,6 +1738,50 @@ def _match_interim_expense(
     return best_tx
 
 
+def inspect_csv_headers(file_path: Path) -> dict[str, Any]:
+    """
+    Reads a CSV statement's header row and first 3 sample rows, auto-detecting
+    column indices and flagging whether manual column mapping is needed.
+    """
+    content = file_path.read_text(encoding="utf-8-sig", errors="replace")
+    lines = [ln for ln in content.splitlines() if ln.strip()]
+    if not lines:
+        return {"headers": [], "sampleRows": [], "detected": {}, "needsMapping": True, "delimiter": ","}
+    first = lines[0]
+    delimiter = ";" if first.count(";") > first.count(",") else ("\t" if first.count("\t") > first.count(",") else ",")
+    reader = list(csv.reader(lines[:6], delimiter=delimiter))
+    raw_headers = [h.strip() for h in reader[0]]
+    headers_low = [h.lower() for h in raw_headers]
+
+    def find_col(patterns: list[str]) -> int:
+        for idx, h in enumerate(headers_low):
+            if any(re.search(p, h) for p in patterns):
+                return idx
+        return -1
+
+    detected = {
+        "date": find_col([r"date", r"posted", r"time", r"fecha"]),
+        "desc": find_col([r"desc", r"merchant", r"payee", r"name", r"memo", r"concepto"]),
+        "amount": find_col([r"^amount$", r"amt", r"importe", r"value", r"total"]),
+        "debit": find_col([r"debit", r"withdrawal", r"outflow", r"cargo", r"expense"]),
+        "credit": find_col([r"credit", r"deposit", r"inflow", r"abono", r"income"]),
+        "type": find_col([r"^type$", r"dr/cr", r"direction"]),
+        "cat_code": find_col([r"category\s*code", r"cat\s*code", r"acct\s*code", r"account\s*code", r"^code$"]),
+        "cat_name": find_col([r"^category$", r"^cat$", r"category\s*name"]),
+        "action": find_col([r"^action$"]),
+        "currency": find_col([r"^currency$", r"^curr$", r"^cur$"]),
+    }
+    has_amt = (detected["amount"] != -1) or (detected["debit"] != -1) or (detected["credit"] != -1)
+    needs_mapping = (detected["date"] == -1) or (detected["desc"] == -1) or (not has_amt)
+    return {
+        "headers": raw_headers,
+        "sampleRows": reader[1:4],
+        "detected": detected,
+        "needsMapping": needs_mapping,
+        "delimiter": delimiter,
+    }
+
+
 def parse_bank_statement_file(
     file_path: Path,
     rules: list[dict[str, Any]],
@@ -1618,6 +1790,7 @@ def parse_bank_statement_file(
     is_credit_card: bool = False,
     target_card_id: str = "",
     target_bank_id: str = "",
+    column_map: dict[str, int] | None = None,
 ) -> list[dict[str, Any]]:
     content = file_path.read_text(encoding="utf-8-sig", errors="replace")
     existing_hashes: set[str] = set()
@@ -1652,7 +1825,7 @@ def parse_bank_statement_file(
     if lower_name.endswith((".ofx", ".qfx")) or re.search(r"<STMTTRN>", content, re.I):
         rows = _parse_ofx(content, rules, categories, existing_hashes)
     else:
-        rows = _parse_csv(content, rules, categories, existing_hashes)
+        rows = _parse_csv(content, rules, categories, existing_hashes, column_map=column_map)
 
     # Credit card CSVs (Amex, Discover, Citi, Capital One, etc.) often export
     # purchases/charges as POSITIVE numbers and payments/refunds as NEGATIVE numbers
@@ -1752,6 +1925,7 @@ def _parse_csv(
     rules: list[dict[str, Any]],
     categories: list[dict[str, Any]],
     existing_hashes: set[str],
+    column_map: dict[str, int] | None = None,
 ) -> list[dict[str, Any]]:
     lines = [ln for ln in content.splitlines() if ln.strip()]
     if len(lines) < 2:
@@ -1767,21 +1941,42 @@ def _parse_csv(
                 return idx
         return -1
 
-    date_col = find_col([r"date", r"posted", r"time", r"fecha"])
-    desc_col = find_col([r"desc", r"merchant", r"payee", r"name", r"memo", r"concepto"])
-    amt_col = find_col([r"^amount$", r"amt", r"importe", r"value", r"total"])
-    debit_col = find_col([r"debit", r"withdrawal", r"outflow", r"cargo", r"expense"])
-    credit_col = find_col([r"credit", r"deposit", r"inflow", r"abono", r"income"])
-    type_col = find_col([r"^type$", r"dr/cr", r"direction"])
+    if column_map is not None:
+        date_col = int(column_map.get("date", -1))
+        desc_col = int(column_map.get("desc", -1))
+        amt_col = int(column_map.get("amount", -1))
+        debit_col = int(column_map.get("debit", -1))
+        credit_col = int(column_map.get("credit", -1))
+        type_col = int(column_map.get("type", -1))
+        cat_code_col = int(column_map.get("cat_code", -1))
+        cat_name_col = int(column_map.get("cat_name", -1))
+        action_col = int(column_map.get("action", -1))
+        cur_col = int(column_map.get("currency", -1))
+        start_idx = int(column_map.get("start_row", 1))
+    else:
+        date_col = find_col([r"date", r"posted", r"time", r"fecha"])
+        desc_col = find_col([r"desc", r"merchant", r"payee", r"name", r"memo", r"concepto"])
+        amt_col = find_col([r"^amount$", r"amt", r"importe", r"value", r"total"])
+        debit_col = find_col([r"debit", r"withdrawal", r"outflow", r"cargo", r"expense"])
+        credit_col = find_col([r"credit", r"deposit", r"inflow", r"abono", r"income"])
+        type_col = find_col([r"^type$", r"dr/cr", r"direction"])
+        cat_code_col = find_col([r"category\s*code", r"cat\s*code", r"acct\s*code", r"account\s*code", r"^code$"])
+        cat_name_col = find_col([r"^category$", r"^cat$", r"category\s*name"])
+        action_col = find_col([r"^action$"])
+        cur_col = find_col([r"^currency$", r"^curr$", r"^cur$"])
 
-    has_header = any(c != -1 for c in (date_col, desc_col, amt_col, debit_col))
-    start_idx = 1 if has_header else 0
-    if date_col == -1:
-        date_col = 0
-    if desc_col == -1:
-        desc_col = 1
-    if amt_col == -1 and debit_col == -1 and credit_col == -1:
-        amt_col = 2
+        has_header = any(c != -1 for c in (date_col, desc_col, amt_col, debit_col))
+        start_idx = 1 if has_header else 0
+        if date_col == -1:
+            date_col = 0
+        if desc_col == -1:
+            desc_col = 1
+        if amt_col == -1 and debit_col == -1 and credit_col == -1:
+            amt_col = 2
+
+    # Build reverse map {account_code: category_id} for CSV Category Code imports
+    cat_codes_by_id = get_category_account_codes({"categories": categories})
+    code_to_cat_id: dict[str, str] = {code: cid for cid, code in cat_codes_by_id.items()}
 
     rows: list[dict[str, Any]] = []
     for cols in reader[start_idx:]:
@@ -1793,9 +1988,11 @@ def _parse_csv(
         merchant = re.sub(r"\s+", " ", cols[desc_col]).strip() if desc_col < len(cols) else "Bank Entry"
         merchant = merchant or "Bank Entry"
 
+        raw_amt_str = ""
         signed: float | None = None
         if amt_col != -1 and amt_col < len(cols) and cols[amt_col].strip():
-            signed = _parse_amount(cols[amt_col])
+            raw_amt_str = cols[amt_col]
+            signed = _parse_amount(raw_amt_str)
             if signed is not None and type_col != -1 and type_col < len(cols):
                 tval = cols[type_col].lower()
                 if "debit" in tval or tval == "dr" or "expense" in tval:
@@ -1803,11 +2000,15 @@ def _parse_csv(
                 elif "credit" in tval or tval == "cr" or "income" in tval:
                     signed = abs(signed)
         else:
-            deb = _parse_amount(cols[debit_col]) if (debit_col != -1 and debit_col < len(cols)) else None
-            cred = _parse_amount(cols[credit_col]) if (credit_col != -1 and credit_col < len(cols)) else None
+            deb_raw = cols[debit_col] if (debit_col != -1 and debit_col < len(cols)) else ""
+            cred_raw = cols[credit_col] if (credit_col != -1 and credit_col < len(cols)) else ""
+            deb = _parse_amount(deb_raw) if deb_raw else None
+            cred = _parse_amount(cred_raw) if cred_raw else None
             if deb is not None and deb != 0:
+                raw_amt_str = deb_raw
                 signed = -abs(deb)
             elif cred is not None and cred != 0:
+                raw_amt_str = cred_raw
                 signed = abs(cred)
 
         if signed is None or signed == 0:
@@ -1815,20 +2016,43 @@ def _parse_csv(
         tx_type = "income" if signed > 0 else "expense"
         abs_amt = round_money(abs(signed))
         ihash = compute_import_hash(d_str, merchant, abs_amt, tx_type)
-        cat_id = match_category_by_rules(
-            merchant, rules, categories, "cat_income_other" if tx_type == "income" else "cat_other"
-        )
-        rows.append(
-            {
-                "date": d_str,
-                "merchant": merchant,
-                "amount": abs_amt,
-                "type": tx_type,
-                "categoryId": cat_id,
-                "importHash": ihash,
-                "isDuplicate": ihash in existing_hashes,
-            }
-        )
+
+        code_val = cols[cat_code_col] if (cat_code_col != -1 and cat_code_col < len(cols)) else ""
+        cat_name_val = cols[cat_name_col] if (cat_name_col != -1 and cat_name_col < len(cols)) else ""
+        inc_resolved = _resolve_csv_income_kind(code_val, cat_name_val) if tx_type == "income" else None
+        if inc_resolved is not None:
+            cat_id, inc_kind = inc_resolved
+            has_explicit_cat = True
+        else:
+            inc_kind = ""
+            resolved_cat = _resolve_csv_category(code_val, cat_name_val, categories, code_to_cat_id, tx_type)
+            has_explicit_cat = bool(resolved_cat)
+            cat_id = resolved_cat or match_category_by_rules(
+                merchant, rules, categories, "cat_income_other" if tx_type == "income" else "cat_other"
+            )
+
+        action_val = str(cols[action_col]).strip().lower() if (action_col != -1 and action_col < len(cols)) else ""
+        pm = "debit" if ("visa purchase" in action_val or "visa credit" in action_val or "debit" in action_val) else ""
+        cur_val = cols[cur_col] if (cur_col != -1 and cur_col < len(cols)) else ""
+        detected_cur = _detect_currency_from_raw(raw_amt_str, cur_val)
+
+        row_dict: dict[str, Any] = {
+            "date": d_str,
+            "merchant": merchant,
+            "amount": abs_amt,
+            "type": tx_type,
+            "categoryId": cat_id,
+            "hasExplicitCategory": has_explicit_cat,
+            "importHash": ihash,
+            "isDuplicate": ihash in existing_hashes,
+        }
+        if inc_kind:
+            row_dict["incomeKind"] = inc_kind
+        if detected_cur:
+            row_dict["currency"] = detected_cur
+        if pm:
+            row_dict["paymentMethod"] = pm
+        rows.append(row_dict)
     return rows
 
 
@@ -2698,6 +2922,76 @@ def compute_account_balances(data: dict[str, Any]) -> dict[str, Any]:
         "iraEur": round_money(totals_eur_by_type.get("IRA", 0.0)),
         "k401Total": round_money(totals_by_type.get("401K", 0.0)),
         "totalsByType": totals_by_type,
+    }
+
+
+def compute_net_worth(data: dict[str, Any]) -> dict[str, Any]:
+    """
+    Computes total Net Worth in USD and EUR from:
+      - Liquid Assets: Cash in Hand + Checking + Savings + CDs + Brokerage Cash + IRA Cash
+      - Investment Assets: Brokerage Stocks (Approx.) + IRA Stocks (Approx.) + 401K
+      - Other Assets: settings['otherAssets'] (vehicles, real estate, etc., USD or EUR)
+      - Liabilities: Credit Card Debt + settings['otherLiabilities'] (loans, mortgages, etc.)
+    """
+    fx = get_eur_to_usd_rate(data)
+    acct_bal = compute_account_balances(data)
+    cc_sum = compute_credit_card_summary(data)
+    settings = data.get("settings", {})
+
+    liquid_usd = round_money(
+        float(acct_bal.get("cashInHandUsd", 0.0))
+        + float(acct_bal.get("checkingUsd", 0.0))
+        + float(acct_bal.get("savingsUsd", 0.0))
+        + float(acct_bal.get("cdUsd", 0.0))
+        + float(acct_bal.get("cashInBrokerageUsd", 0.0))
+        + float(acct_bal.get("iraUsd", 0.0))
+    )
+
+    brok_stk_rows = acct_bal.get("brokerageStocksRows") or []
+    brok_stocks_val = (
+        round_money(sum(float(r.get("estimatedUsd", 0.0)) for r in brok_stk_rows))
+        if brok_stk_rows
+        else float(settings.get("brokerageStocksApprox", settings.get("brokerageStocksApproxValue", 0.0)) or 0.0)
+    )
+    ira_stocks_val = float(settings.get("iraStocksApprox", settings.get("iraStocksApproxValue", 0.0)) or 0.0)
+    k401_val = float(acct_bal.get("k401Total", 0.0))
+    investments_usd = round_money(brok_stocks_val + ira_stocks_val + k401_val)
+
+    other_assets_list = [a for a in (settings.get("otherAssets") or []) if not a.get("deletedAt")]
+    other_assets_usd = round_money(
+        sum(
+            convert_currency(float(a.get("value", 0.0) or 0.0), str(a.get("currency") or "USD"), "USD", fx)
+            for a in other_assets_list
+        )
+    )
+
+    cc_debt_usd = round_money(max(0.0, float(cc_sum.get("totalDebt", 0.0) or 0.0)))
+    other_liab_list = [l for l in (settings.get("otherLiabilities") or []) if not l.get("deletedAt")]
+    other_liab_usd = round_money(
+        sum(
+            convert_currency(float(l.get("value", 0.0) or 0.0), str(l.get("currency") or "USD"), "USD", fx)
+            for l in other_liab_list
+        )
+    )
+
+    total_assets_usd = round_money(liquid_usd + investments_usd + other_assets_usd)
+    total_liab_usd = round_money(cc_debt_usd + other_liab_usd)
+    net_worth_usd = round_money(total_assets_usd - total_liab_usd)
+    net_worth_eur = convert_currency(net_worth_usd, "USD", "EUR", fx)
+
+    return {
+        "eurToUsd": fx,
+        "liquidAssetsUsd": liquid_usd,
+        "investmentAssetsUsd": investments_usd,
+        "otherAssetsUsd": other_assets_usd,
+        "otherAssetsCount": len(other_assets_list),
+        "totalAssetsUsd": total_assets_usd,
+        "ccDebtUsd": cc_debt_usd,
+        "otherLiabilitiesUsd": other_liab_usd,
+        "otherLiabilitiesCount": len(other_liab_list),
+        "totalLiabilitiesUsd": total_liab_usd,
+        "netWorthUsd": net_worth_usd,
+        "netWorthEur": net_worth_eur,
     }
 
 
@@ -3986,6 +4280,43 @@ def apply_category_fixed_payment(
 # ---------------------------------------------------------------------------
 # Profit & Loss Style Budget Sheet (Income / Revenues + Itemized Expenses)
 # ---------------------------------------------------------------------------
+BUDGET_REGULAR_GROUP_CODES: dict[str, int] = {
+    "general": 3100,
+    "taxes": 3300,
+    "insurance": 3500,
+    "home": 3700,
+    "vehicle": 3900,
+}
+
+
+def get_category_account_codes(data: dict[str, Any]) -> dict[str, str]:
+    """
+    Returns {category_id: account_code} matching the exact Budget Statement Chart of Accounts:
+      - 2000s (2010, 2020, ...): Fixed / Recurring Monthly Expenses
+      - 3100s (3110, 3120, ...): Regular Expenses — GENERAL
+      - 3300s (3310, 3320, ...): Regular Expenses — TAXES
+      - 3500s (3510, 3520, ...): Regular Expenses — INSURANCE
+      - 3700s (3710, 3720, ...): Regular Expenses — HOME
+      - 3900s (3910, 3920, ...): Regular Expenses — VEHICLE
+    """
+    codes: dict[str, str] = {}
+    cats = [c for c in data.get("categories", []) if not c.get("deletedAt") and c.get("kind", "expense") == "expense"]
+
+    fx_cats = [c for c in cats if bool(c.get("isFixedCost", False))]
+    fx_cats.sort(key=lambda c: (_FIXED_ORDER_BY_ID.get(c["id"], 999), str(c.get("name", "")).lower()))
+    for i, c in enumerate(fx_cats):
+        codes[c["id"]] = str(2000 + (i + 1) * 10)
+
+    reg_cats = [c for c in cats if not bool(c.get("isFixedCost", False))]
+    for g_idx, (g_key, _g_title, _g_sub) in enumerate(BUDGET_REGULAR_GROUPS):
+        g_base = BUDGET_REGULAR_GROUP_CODES.get(g_key, 4200 + g_idx * 200)
+        g_cats = [c for c in reg_cats if infer_budget_group(c) == g_key]
+        g_cats.sort(key=lambda c: (_REGULAR_ORDER_BY_ID.get(c["id"], 999), str(c.get("name", "")).lower()))
+        for r_idx, c in enumerate(g_cats):
+            codes[c["id"]] = str(g_base + (r_idx + 1) * 10)
+    return codes
+
+
 def compute_budget_pnl_sheet(
     data: dict[str, Any],
     period_mode: str = "monthly",
@@ -4001,7 +4332,7 @@ def compute_budget_pnl_sheet(
     mk = month_key or today_iso()[:7]
     year, month = map(int, mk.split("-"))
     mode = (period_mode or "monthly").strip().lower()
-    if mode not in ("monthly", "ytd", "annual"):
+    if mode not in ("monthly", "quarterly", "ytd", "annual"):
         mode = "monthly"
 
     month_names = [
@@ -4013,6 +4344,12 @@ def compute_budget_pnl_sheet(
         period_months = [mk]
         mult = 1
         period_label = f"{m_name} {year}"
+    elif mode == "quarterly":
+        q = ((month - 1) // 3) + 1
+        q_start = (q - 1) * 3 + 1
+        period_months = [f"{year:04d}-{m:02d}" for m in range(q_start, q_start + 3)]
+        mult = 3
+        period_label = f"Q{q} {year}"
     elif mode == "ytd":
         period_months = [f"{year:04d}-{m:02d}" for m in range(1, month + 1)]
         mult = month
@@ -4206,6 +4543,9 @@ def compute_budget_pnl_sheet(
         g["statusLevel"] = lvl
         income_category_rows.append(g)
 
+    for i, g in enumerate(income_category_rows):
+        g["accountCode"] = str(1000 + (i + 1) * 10)
+
     tot_inc_bud = round_money(sum(r["budgeted"] for r in fixed_income_rows))
     tot_inc_act = round_money(
         sum(r["actual"] for r in fixed_income_rows) + sum(r["actual"] for r in one_time_income_rows)
@@ -4281,6 +4621,8 @@ def compute_budget_pnl_sheet(
 
     # Sort Fixed Expenses in exact Budget Statement order (custom fixed items alphabetically after)
     fixed_expense_rows.sort(key=lambda r: (_FIXED_ORDER_BY_ID.get(r["id"], 999), str(r["name"]).lower()))
+    for i, r in enumerate(fixed_expense_rows):
+        r["accountCode"] = str(2000 + (i + 1) * 10)
 
     # Include external outgoing transfers (Wire / SWIFT / External ACH — no internal toAccountId)
     # under Regular Expenses -> GENERAL so Total Expenses & Net Profit reconcile 100% with All Expenses
@@ -4342,16 +4684,20 @@ def compute_budget_pnl_sheet(
             }
         )
 
-    # Build the 5 Budget Statement Regular Expense sub-groups (GENERAL, TAXES, INSURANCE, HOME, VEHICLE)
+    # Build the 5 Budget Statement Regular Expense sub-groups (3100 GENERAL, 3300 TAXES, 3500 INSURANCE, 3700 HOME, 3900 VEHICLE)
     regular_expense_groups: list[dict[str, Any]] = []
-    for g_key, g_title, g_sub_lbl in BUDGET_REGULAR_GROUPS:
+    for g_idx, (g_key, g_title, g_sub_lbl) in enumerate(BUDGET_REGULAR_GROUPS):
+        g_base = BUDGET_REGULAR_GROUP_CODES.get(g_key, 4100 + g_idx * 200)
         g_rows = [r for r in regular_expense_rows if r.get("budgetGroup") == g_key]
         g_rows.sort(key=lambda r: (_REGULAR_ORDER_BY_ID.get(r["id"], 999), str(r["name"]).lower()))
+        for r_idx, r in enumerate(g_rows):
+            r["accountCode"] = str(g_base + (r_idx + 1) * 10)
         g_bud = round_money(sum(r["budgeted"] for r in g_rows))
         g_act = round_money(sum(r["actual"] for r in g_rows))
         regular_expense_groups.append(
             {
                 "groupKey": g_key,
+                "groupCode": str(g_base),
                 "groupTitle": g_title,
                 "subtotalLabel": g_sub_lbl,
                 "rows": g_rows,
@@ -4500,10 +4846,11 @@ def export_budget_pnl_csv(
     rows: list[list[str]] = [
         ["", "Budget Statement", pnl["periodLabel"], "", ""],
         ["Category", "Item", "Projected", "Actual", "Over/Under"],
-        ["", "INCOME / REVENUES", "", "", ""],
+        ["1000", "INCOME / REVENUES", "", "", ""],
     ]
     for r in pnl["incomeCategoryRows"]:
-        rows.append(["", r["name"], f"{r['budgeted']:.2f}", f"{r['actual']:.2f}", f"{r['variance']:.2f}"])
+        code = r.get("accountCode", "")
+        rows.append(["", f"{code}  {r['name']}" if code else r["name"], f"{r['budgeted']:.2f}", f"{r['actual']:.2f}", f"{r['variance']:.2f}"])
     rows.append([
         "",
         "TOTAL INCOME / REVENUES",
@@ -4512,11 +4859,12 @@ def export_budget_pnl_csv(
         f"{pnl['totalIncomeVariance']:.2f}",
     ])
     rows.append(["", "", "", "", ""])
-    rows.append(["", "FIXED / RECURRING MONTHLY EXPENSES", "", "", ""])
+    rows.append(["2000", "FIXED / RECURRING MONTHLY EXPENSES", "", "", ""])
     for r in pnl["fixedExpenseRows"]:
         if not include_zero_rows and r["budgeted"] == 0 and r["actual"] == 0:
             continue
-        rows.append(["", r["name"], f"{r['budgeted']:.2f}", f"{r['actual']:.2f}", f"{r['variance']:.2f}"])
+        code = r.get("accountCode", "")
+        rows.append(["", f"{code}  {r['name']}" if code else r["name"], f"{r['budgeted']:.2f}", f"{r['actual']:.2f}", f"{r['variance']:.2f}"])
     rows.append([
         "",
         "Subtotal — Fixed/Recurring Expenses",
@@ -4525,13 +4873,15 @@ def export_budget_pnl_csv(
         f"{pnl['totalFixedExpenseVariance']:.2f}",
     ])
     rows.append(["", "", "", "", ""])
-    rows.append(["", "REGULAR EXPENSES", "", "", ""])
+    rows.append(["3000", "REGULAR EXPENSES", "", "", ""])
     for grp in pnl["regularExpenseGroups"]:
-        rows.append([grp["groupTitle"], "", "", "", ""])
+        g_code = grp.get("groupCode", "")
+        rows.append([f"{g_code}  {grp['groupTitle']}" if g_code else grp["groupTitle"], "", "", "", ""])
         for r in grp["rows"]:
             if not include_zero_rows and r["budgeted"] == 0 and r["actual"] == 0:
                 continue
-            rows.append(["", r["name"], f"{r['budgeted']:.2f}", f"{r['actual']:.2f}", f"{r['variance']:.2f}"])
+            code = r.get("accountCode", "")
+            rows.append(["", f"{code}  {r['name']}" if code else r["name"], f"{r['budgeted']:.2f}", f"{r['actual']:.2f}", f"{r['variance']:.2f}"])
         rows.append([
             "",
             grp["subtotalLabel"],
@@ -4672,3 +5022,177 @@ def get_budget_row_transactions(
 
     out.sort(key=lambda t: (str(t.get("date", "")), int(t.get("updatedAt", 0))), reverse=True)
     return out
+
+
+# ---------------------------------------------------------------------------
+# Multi-Year Comparison: Mo/Mo, Qt/Qt, Yr/Yr vs Previous 2 Years
+# ---------------------------------------------------------------------------
+def compute_period_comparison(
+    data: dict[str, Any],
+    mode: str = "monthly",
+    year: int | None = None,
+    month: int | None = None,
+    quarter: int | None = None,
+) -> dict[str, Any]:
+    """
+    Compares a selected period (Monthly, Quarterly, or Annual) against the
+    same period in the previous 2 years (Year, Year-1, Year-2).
+    All amounts are in USD ($) with live EUR conversion rate included.
+    """
+    today = today_iso()
+    cur_y = int(year if year is not None else int(today[:4]))
+    cur_m = int(month if month is not None else int(today[5:7]))
+    cur_m = max(1, min(12, cur_m))
+    cur_q = int(quarter if quarter is not None else (((cur_m - 1) // 3) + 1))
+    cur_q = max(1, min(4, cur_q))
+
+    m_mode = (mode or "monthly").strip().lower()
+    if m_mode not in ("monthly", "quarterly", "annual"):
+        m_mode = "monthly"
+
+    short_months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    years = [cur_y, cur_y - 1, cur_y - 2]
+
+    if m_mode == "monthly":
+        mk_list = [f"{y:04d}-{cur_m:02d}" for y in years]
+        col_labels = [f"{short_months[cur_m - 1]} {y}" for y in years]
+        title = f"Mo / Mo Comparison  ·  {short_months[cur_m - 1]} {years[0]} vs {years[1]} vs {years[2]}"
+    elif m_mode == "quarterly":
+        q_m = (cur_q - 1) * 3 + 1
+        mk_list = [f"{y:04d}-{q_m:02d}" for y in years]
+        col_labels = [f"Q{cur_q} {y}" for y in years]
+        title = f"Qt / Qt Comparison  ·  Q{cur_q} {years[0]} vs Q{cur_q} {years[1]} vs Q{cur_q} {years[2]}"
+    else:
+        mk_list = [f"{y:04d}-12" for y in years]
+        col_labels = [f"{y}" for y in years]
+        title = f"Yr / Yr Comparison  ·  {years[0]} vs {years[1]} vs {years[2]}"
+
+    pnls = [compute_budget_pnl_sheet(data, period_mode=m_mode, month_key=mk) for mk in mk_list]
+
+    def _delta_pack(v0: float, v1: float, v2: float) -> dict[str, Any]:
+        d = round_money(v0 - v1)
+        pct = round((d / abs(v1)) * 100.0, 1) if abs(v1) > 0.005 else None
+        return {"cur": round_money(v0), "prev1": round_money(v1), "prev2": round_money(v2), "delta": d, "deltaPct": pct}
+
+    # Align Income rows (1000 series)
+    inc_order: list[str] = []
+    inc_code_by_name: dict[str, str] = {}
+    inc_vals: list[dict[str, float]] = [{}, {}, {}]
+    for idx, p in enumerate(pnls):
+        for r in p["incomeCategoryRows"]:
+            nm = str(r["name"])
+            if nm not in inc_code_by_name:
+                inc_order.append(nm)
+                inc_code_by_name[nm] = str(r.get("accountCode") or "")
+            inc_vals[idx][nm] = round_money(float(r.get("actual", 0.0)))
+    income_rows = [
+        {"code": inc_code_by_name[nm], "name": nm, **_delta_pack(inc_vals[0].get(nm, 0.0), inc_vals[1].get(nm, 0.0), inc_vals[2].get(nm, 0.0))}
+        for nm in inc_order
+    ]
+
+    # Align Fixed Expense rows (2000 series)
+    fx_order: list[str] = []
+    fx_meta: dict[str, tuple[str, str]] = {}
+    fx_vals: list[dict[str, float]] = [{}, {}, {}]
+    for idx, p in enumerate(pnls):
+        for r in p["fixedExpenseRows"]:
+            key = str(r.get("id") or r["name"])
+            if key not in fx_meta:
+                fx_order.append(key)
+                fx_meta[key] = (str(r.get("accountCode") or ""), str(r["name"]))
+            fx_vals[idx][key] = round_money(float(r.get("actual", 0.0)))
+    fixed_rows = [
+        {"code": fx_meta[k][0], "name": fx_meta[k][1], **_delta_pack(fx_vals[0].get(k, 0.0), fx_vals[1].get(k, 0.0), fx_vals[2].get(k, 0.0))}
+        for k in fx_order
+    ]
+
+    # Align Regular Expense groups (3100, 3300, 3500, 3700, 3900)
+    regular_groups: list[dict[str, Any]] = []
+    grp_by_key = [{g["groupKey"]: g for g in p["regularExpenseGroups"]} for p in pnls]
+    for g0 in pnls[0]["regularExpenseGroups"]:
+        g_key = g0["groupKey"]
+        row_order: list[str] = []
+        row_meta: dict[str, tuple[str, str]] = {}
+        row_vals: list[dict[str, float]] = [{}, {}, {}]
+        for idx in range(3):
+            g = grp_by_key[idx].get(g_key)
+            if not g:
+                continue
+            for r in g["rows"]:
+                rk = str(r.get("id") or r["name"])
+                if rk not in row_meta:
+                    row_order.append(rk)
+                    row_meta[rk] = (str(r.get("accountCode") or ""), str(r["name"]))
+                row_vals[idx][rk] = round_money(float(r.get("actual", 0.0)))
+        aligned_rows = [
+            {"code": row_meta[rk][0], "name": row_meta[rk][1], **_delta_pack(row_vals[0].get(rk, 0.0), row_vals[1].get(rk, 0.0), row_vals[2].get(rk, 0.0))}
+            for rk in row_order
+        ]
+        g_tots = [float((grp_by_key[i].get(g_key) or {}).get("totalActual", 0.0)) for i in range(3)]
+        regular_groups.append(
+            {
+                "groupKey": g_key,
+                "groupCode": g0["groupCode"],
+                "groupTitle": g0["groupTitle"],
+                "subtotalLabel": g0["subtotalLabel"],
+                **_delta_pack(g_tots[0], g_tots[1], g_tots[2]),
+                "rows": aligned_rows,
+            }
+        )
+
+    tot_inc = _delta_pack(pnls[0]["totalIncomeActual"], pnls[1]["totalIncomeActual"], pnls[2]["totalIncomeActual"])
+    tot_fx = _delta_pack(pnls[0]["totalFixedExpenseActual"], pnls[1]["totalFixedExpenseActual"], pnls[2]["totalFixedExpenseActual"])
+    tot_exp = _delta_pack(pnls[0]["totalExpenseActual"], pnls[1]["totalExpenseActual"], pnls[2]["totalExpenseActual"])
+    tot_net = _delta_pack(pnls[0]["netActual"], pnls[1]["netActual"], pnls[2]["netActual"])
+
+    return {
+        "mode": m_mode,
+        "year": cur_y,
+        "month": cur_m,
+        "quarter": cur_q,
+        "labels": col_labels,
+        "title": title,
+        "eurToUsd": get_eur_to_usd_rate(data),
+        "totals": {"income": tot_inc, "fixedExpense": tot_fx, "expense": tot_exp, "net": tot_net},
+        "incomeRows": income_rows,
+        "fixedRows": fixed_rows,
+        "regularGroups": regular_groups,
+    }
+
+
+def export_period_comparison_csv(comp: dict[str, Any]) -> str:
+    """Exports a Mo/Mo, Qt/Qt, or Yr/Yr multi-year comparison table to CSV."""
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    l0, l1, l2 = comp["labels"]
+    w.writerow(["Code", "Category / Item", l0, l1, l2, f"Delta ({l0} vs {l1})", "Delta %"])
+
+    def _pct(p: float | None) -> str:
+        return "" if p is None else f"{p:+.1f}%"
+
+    w.writerow(["1000", "INCOME / REVENUES", "", "", "", "", ""])
+    for r in comp["incomeRows"]:
+        w.writerow([r["code"], r["name"], f"{r['cur']:.2f}", f"{r['prev1']:.2f}", f"{r['prev2']:.2f}", f"{r['delta']:+.2f}", _pct(r["deltaPct"])])
+    ti = comp["totals"]["income"]
+    w.writerow(["", "TOTAL INCOME", f"{ti['cur']:.2f}", f"{ti['prev1']:.2f}", f"{ti['prev2']:.2f}", f"{ti['delta']:+.2f}", _pct(ti["deltaPct"])])
+    w.writerow([])
+
+    w.writerow(["2000", "FIXED / RECURRING EXPENSES", "", "", "", "", ""])
+    for r in comp["fixedRows"]:
+        w.writerow([r["code"], r["name"], f"{r['cur']:.2f}", f"{r['prev1']:.2f}", f"{r['prev2']:.2f}", f"{r['delta']:+.2f}", _pct(r["deltaPct"])])
+    tf = comp["totals"]["fixedExpense"]
+    w.writerow(["", "Subtotal — Fixed Expenses", f"{tf['cur']:.2f}", f"{tf['prev1']:.2f}", f"{tf['prev2']:.2f}", f"{tf['delta']:+.2f}", _pct(tf["deltaPct"])])
+    w.writerow([])
+
+    for g in comp["regularGroups"]:
+        w.writerow([g["groupCode"], g["groupTitle"], "", "", "", "", ""])
+        for r in g["rows"]:
+            w.writerow([r["code"], r["name"], f"{r['cur']:.2f}", f"{r['prev1']:.2f}", f"{r['prev2']:.2f}", f"{r['delta']:+.2f}", _pct(r["deltaPct"])])
+        w.writerow(["", g["subtotalLabel"], f"{g['cur']:.2f}", f"{g['prev1']:.2f}", f"{g['prev2']:.2f}", f"{g['delta']:+.2f}", _pct(g["deltaPct"])])
+        w.writerow([])
+
+    te = comp["totals"]["expense"]
+    tn = comp["totals"]["net"]
+    w.writerow(["", "TOTAL EXPENSES", f"{te['cur']:.2f}", f"{te['prev1']:.2f}", f"{te['prev2']:.2f}", f"{te['delta']:+.2f}", _pct(te["deltaPct"])])
+    w.writerow(["", "NET PROFIT / (LOSS)", f"{tn['cur']:.2f}", f"{tn['prev1']:.2f}", f"{tn['prev2']:.2f}", f"{tn['delta']:+.2f}", _pct(tn["deltaPct"])])
+    return buf.getvalue()
