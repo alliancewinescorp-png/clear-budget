@@ -425,6 +425,154 @@ class ClearBudgetDesktopApp:
         self.data["settings"]["updatedAt"] = now_ms()
         self.persist(f"Updated offline X-Rate: €1.00 = ${float(new_r):.4f}.")
 
+    def _help_text_for_window(self, window_title: str) -> tuple[str, str]:
+        t = (window_title or "").strip().lower()
+        if "overview" in t:
+            return (
+                "Overview / Balances — Instructions",
+                "• All 8 balance cards (Cash in Hand, Cash in Bank, Savings & CDs, CC Debt, Brokerage Cash, "
+                "Brokerage Stocks, IRA Cash, IRA Stocks) are editable on the spot — click [Edit] or click the dollar/euro amount ($0.00 allowed).\n\n"
+                "• Cash in Hand Editor offers 3 modes: 1) Correction (set exact amount), 2) Add (add cash), 3) Delete (subtract or Clear to 0.00).\n\n"
+                "• Dual Currency ($ and €): Cash in Hand displays in your local currency with USD/EUR equivalent; Bank, Brokerage, IRA & CC display in USD ($) with EUR (€) below. "
+                "Click 'X-Rate [Edit]' at the top-right of any window to adjust the offline EUR → USD rate anytime.\n\n"
+                "• Debit cards sharing the same last 4 digits as a Brokerage Cash account automatically roll into Brokerage Cash.\n\n"
+                "• Upcoming Deposits & Expenses lists scheduled Fixed Income, Fixed Expenses, Auto-Monthly Regular Expenses, and Credit Card closing dates for the next 35 days."
+            )
+        if "budget" in t and "entries" in t:
+            return (
+                "Budget Category Drill-Down — Instructions",
+                "• Lists every individual transaction (or external Wire/SWIFT transfer) that sums into the selected Budget Sheet row.\n\n"
+                "• Double-click any row (or click 'Edit Entry') to modify amount, currency, payment method, date, or payee.\n\n"
+                "• Use '+ Add Entry', 'Recategorize', 'View Receipt', or 'Delete Entry' — the Budget Sheet recalculates immediately."
+            )
+        if "budget" in t:
+            return (
+                "Budget Sheet (Profit & Loss) — Instructions",
+                "• Switch between Monthly, Year-to-Date (YTD), and Annual views, and use ◀ / ▶ to browse months or preview 2027.\n\n"
+                "• Edit Projected: Click any Income, Fixed Expense, or Regular Expense row and click 'Edit Projected' to set its monthly target (0.00 allowed) and currency (USD $ or EUR €).\n\n"
+                "• Edit Actual: Click any row and click 'Edit Actual' to adjust or zero out its actual total directly.\n\n"
+                "• View / Edit Entries: Inspect and edit every individual transaction adding up to that row.\n\n"
+                "• + Add Cat / Del Cat: Add custom categories to any section or delete unused ones. Export to CSV anytime."
+            )
+        if "expense" in t and "all expenses" not in t and "fixed expense" not in t and "recurring" not in t:
+            return (
+                "Enter / Edit Expense — Instructions",
+                "• Choose REGULAR EXPENSE (day-to-day) or FIXED / RECURRING EXPENSE (Rent, Mortgage, Loans, Phone, etc.) at top.\n\n"
+                "• Both PAYMENT METHOD and TYPE start blank on new expenses so you explicitly choose the right account and category before saving.\n\n"
+                "• Currency: Pick EUR (€) or USD ($) right beside AMOUNT. Cash in Hand & Debit default to EUR; Checking, Credit Cards, Wire, Brokerage, IRA & Fixed Costs default to USD.\n\n"
+                "• Scan / Upload Receipt runs 100% offline Windows OCR on your computer (zero bytes uploaded). Check 'Repeat Monthly' for recurring regular bills like Health Insurance/Medicare without moving them into Fixed Expenses."
+            )
+        if "income" in t:
+            return (
+                "Enter / View Income — Instructions",
+                "• Fixed / Recurring Income (e.g., SSA retirement, salary, tenant rent) automatically projects each month and appears in Upcoming Deposits.\n\n"
+                "• One-Time / Variable Income logs individual deposits (refunds, stock sales, items sold, interest) directly into your selected account and Budget Sheet.\n\n"
+                "• Brokerage Stock Sales and IRA Stock Sales automatically update their respective Brokerage Cash or IRA Cash accounts."
+            )
+        if "transfer" in t:
+            return (
+                "Log & View Transfers — Instructions",
+                "• Choose Transfer Method: Internal Transfer, ACH, Wire, or SWIFT.\n\n"
+                "• Select From Account and To Account (the To dropdown automatically excludes the From account so you cannot transfer to the same account).\n\n"
+                "• For external Wire / SWIFT / ACH payments to a person or outside bank, choose 'Other / External Recipient' in To Account and enter Recipient Name, Mediating Entity, Recipient Acct #, and/or SWIFT / BIC #.\n\n"
+                "• Internal transfers move cash between your own accounts without counting as expenses; external outgoing transfers automatically appear in All Expenses and Budget Sheet (Wire / SWIFT / External Transfers)."
+            )
+        if "cash in hand" in t:
+            return (
+                "View All Cash in Hand Transactions — Instructions",
+                "• Shows every Cash in Hand expense and cash deposit along with your live Cash in Hand balance, Cash In, and Cash Out totals.\n\n"
+                "• Filter by All Cash / Expenses Only / Income Only, search by merchant or category, or click any column header to sort.\n\n"
+                "• Double-click a row (or click 'Edit Entry') to change its payment method, currency, category, or amount, or click 'Download CSV' to export."
+            )
+        if "credit card" in t:
+            return (
+                "View Credit Card Transactions — Instructions",
+                "• Select 'All Credit Cards' or an individual card to view its billing cycle dates, carryover, cycle charges, and total debt.\n\n"
+                "• Click 'Import Statement File' to load CSV/OFX/QFX statements from your bank portal — matching Interim expenses automatically verify ✓.\n\n"
+                "• Use the bottom buttons to Recategorize, Move to Debit / CC / Bank / Brokerage / Cash in Hand, Delete Entry, or CLEAR ALL."
+            )
+        if "banking" in t or "debit" in t:
+            return (
+                "View Banking & Debit Accounts — Instructions",
+                "• Displays Checking, Savings, Debit, Brokerage, and CD accounts (Cash in Hand is kept separate in View All Cash in Hand Transactions).\n\n"
+                "• Click 'Import Statement File' to import CSV/OFX/QFX statements and auto-verify Interim expenses ✓.\n\n"
+                "• Select any transaction and use the bottom buttons to Recategorize, Move to Debit / CC / Bank / Brokerage / Cash in Hand, Delete Entry, or CLEAR ALL."
+            )
+        if "all expenses" in t:
+            return (
+                "View All Expenses — Instructions",
+                "• Displays every expense across Cash in Hand, Credit Card, Debit, Bank, Brokerage, and IRA together in one table.\n\n"
+                "• Use 'List By', Type filter, Category filter, Search, or click any column header to sort.\n\n"
+                "• Each row displays in its own currency (€ or $), while the top bar summarizes totals in USD ($) and EUR (€). Double-click any row to edit."
+            )
+        if "account" in t:
+            return (
+                "Accounts & Cards — Instructions",
+                "• Manage all Checking, Savings, Debit, Brokerage Cash, Brokerage Stocks (Approx.), CD, IRA, 401K, Cash in Hand, and Credit Card accounts in one place.\n\n"
+                "• Set each account's Account Currency (USD $ or EUR €), Last 4 Digits, and Starting Balance.\n\n"
+                "• Every account updates its balance individually from linked transactions and transfers."
+            )
+        if "device" in t or "sync" in t:
+            return (
+                "Devices & Private Home Wi-Fi Sync — Instructions",
+                "• ClearBudget is 100% local with zero cloud servers. Sync between your PC and Android phone strictly over your private Home Wi-Fi router (RFC-1918 local IPs only) using AES-256 encryption.\n\n"
+                "• Pair devices with a one-time code under Add / Delete Device, then click Sync Devices anytime to merge changes."
+            )
+        if "personalize" in t or "setting" in t:
+            return (
+                "Settings & Personalize — Instructions",
+                "• Accounts & Cards: Add/edit all bank, brokerage, IRA, cash, and credit card accounts and currencies.\n\n"
+                "• Devices: Pair and sync over private Home Wi-Fi.\n\n"
+                "• Personalize Display: Customize SERA dark/light theme presets, accent colors, fonts, and currency symbol.\n\n"
+                "• Archive Year Backup: Save a complete offline year-end backup folder (JSON vault snapshot + Annual Budget Statement CSV + Year Transactions CSV) without changing your live vault."
+            )
+        return (
+            "ClearBudget — Quick Instructions & Help",
+            "• 100% Standalone Local App · Zero Cloud · Zero Cookies · Zero Tracking.\n\n"
+            "• OVERVIEW / BALANCES: Live dual-currency ($ / €) snapshot of all 8 balance cards (all editable on the spot), monthly cash flow, and upcoming bills/deposits.\n\n"
+            "• BUDGET SHEET: Monthly, YTD, and Annual Profit & Loss statement with Edit Projected (with USD/EUR), Edit Actual, View / Edit Entries drill-down, and CSV export.\n\n"
+            "• ENTER EXPENSES / INCOME: Log Regular or Fixed expenses (with per-charge €/$ currency and offline receipt OCR) and Fixed or One-Time income.\n\n"
+            "• LOG TRANSFERS: Record Internal, ACH, Wire, or SWIFT transfers (including external recipients with Acct # & SWIFT #).\n\n"
+            "• X-Rate [Edit]: Click the X-Rate display in the top-right of ANY window to update your offline EUR → USD exchange rate anytime.\n\n"
+            "• SETTINGS → ARCHIVE YEAR BACKUP: Save a complete year-end backup + CSV spreadsheets anytime."
+        )
+
+    def _open_context_help_dialog(self, context_title: str = "Main Menu", parent: tk.Misc | None = None) -> None:
+        h_title, h_body = self._help_text_for_window(context_title)
+        win, outer = self._create_themed_dialog(h_title, 620, 440, resizable=True, parent=parent, show_help=False)
+        body = tk.Frame(outer, bg=SURFACE)
+        body.pack(fill="both", expand=True, padx=16, pady=12)
+
+        tk.Label(body, text=h_title, bg=SURFACE, fg=BORDER, font=self._font(2, bold=True), anchor="w").pack(
+            fill="x", pady=(0, 8)
+        )
+        txt_wrap = tk.Frame(body, bg=BG)
+        txt_wrap.pack(fill="both", expand=True, pady=(0, 10))
+        txt = tk.Text(
+            txt_wrap,
+            bg=BG,
+            fg=FG,
+            font=self._font(-1),
+            wrap="word",
+            relief="flat",
+            bd=0,
+            padx=12,
+            pady=10,
+            highlightthickness=1,
+            highlightbackground=CTRL_BORDER,
+        )
+        vsb = ttk.Scrollbar(txt_wrap, orient="vertical", command=txt.yview)
+        txt.configure(yscrollcommand=vsb.set)
+        txt.insert("1.0", h_body)
+        txt.config(state="disabled")
+        txt.pack(side="left", fill="both", expand=True)
+        vsb.pack(side="right", fill="y")
+
+        foot = tk.Frame(body, bg=SURFACE)
+        foot.pack(fill="x")
+        self._btn(foot, "Zero-Network Privacy Proof", lambda: self.show_zero_network_proof(), small=True).pack(side="left")
+        self._btn(foot, "Close", win.destroy, primary=True, small=True).pack(side="right")
+
     def _create_themed_dialog(
         self,
         title: str,
@@ -434,6 +582,7 @@ class ClearBudgetDesktopApp:
         modal: bool = True,
         parent: tk.Misc | None = None,
         singleton_key: str | None = None,
+        show_help: bool = True,
     ) -> tuple[tk.Toplevel, tk.Frame]:
         if singleton_key and singleton_key in self._singleton_windows:
             existing_win = self._singleton_windows[singleton_key]
@@ -467,9 +616,20 @@ class ClearBudgetDesktopApp:
         )
         outer_card.pack(fill="both", expand=True, padx=6, pady=6)
 
-        # Global live offline X-Rate bar at top-right of every ClearBudget window
+        # Global live offline X-Rate + Help / Instructions bar at top-right of every ClearBudget window
         fx_bar = tk.Frame(outer_card.body, bg=SURFACE)
         fx_bar.pack(fill="x", padx=10, pady=(4, 0))
+        if show_help:
+            help_win_lbl = tk.Label(
+                fx_bar,
+                text="? Help / Instructions",
+                bg=SURFACE,
+                fg=ACCENT,
+                font=self._font(-2, bold=True),
+                cursor="hand2",
+            )
+            help_win_lbl.pack(side="right", padx=(12, 0))
+            help_win_lbl.bind("<Button-1>", lambda _e, t=title, w=win: self._open_context_help_dialog(t, parent=w))
         fx_lbl = tk.Label(
             fx_bar,
             textvariable=self._fx_rate_label_var,
@@ -756,6 +916,12 @@ class ClearBudgetDesktopApp:
         )
         fx_main_lbl.pack(side="left", padx=(0, 10))
         fx_main_lbl.bind("<Button-1>", lambda _e: self._edit_fx_rate_dialog(parent=self.root))
+
+        help_main_lbl = tk.Label(
+            right, text="? Help", bg=BG, fg=ACCENT, font=self._font(-1, bold=True), cursor="hand2"
+        )
+        help_main_lbl.pack(side="left", padx=(0, 8))
+        help_main_lbl.bind("<Button-1>", lambda _e: self._open_context_help_dialog("Main Menu", parent=self.root))
 
         help_lbl = tk.Label(
             right, text="? Privacy", bg=BG, fg=MUTED, font=self._font(-1, bold=True), cursor="hand2"
