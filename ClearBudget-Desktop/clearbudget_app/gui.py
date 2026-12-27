@@ -132,7 +132,7 @@ class ClearBudgetDesktopApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title(
-            f"ClearBudget Desktop v{__version__} — 100% Local · Zero Cloud · Zero Cookies"
+            f"ClearBudget Desktop v{__version__} (Beta) — 100% Local · Zero Cloud · Zero Cookies"
         )
         self.root.geometry("460x675")
         self.root.minsize(430, 640)
@@ -940,7 +940,7 @@ class ClearBudgetDesktopApp:
 
         tk.Label(
             self.shell,
-            text="BUDGET  ·  TRACK  ·  SYNC",
+            text=f"BUDGET  ·  TRACK  ·  SYNC  ·  v{__version__} Beta",
             bg=BG,
             fg=MUTED,
             font=self._font(-1),
