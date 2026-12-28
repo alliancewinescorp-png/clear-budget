@@ -24,6 +24,8 @@ import tkinter as tk
 from tkinter import ttk
 from typing import Any, Callable
 
+from .i18n import tr
+
 FONT_FAMILIES = [
     "Segoe UI Semilight",
     "Segoe UI",
@@ -407,6 +409,7 @@ class OvalButton(tk.Canvas):
         parent_bg: str | None = None,
         min_width: int | None = None,
     ) -> None:
+        text = tr(text)
         self._text = text
         self._command = command
         self._role = role
@@ -459,6 +462,7 @@ class OvalButton(tk.Canvas):
             self._draw()
 
     def set_text(self, text: str) -> None:
+        text = tr(text)
         if self._text != text:
             self._text = text
             self._draw()

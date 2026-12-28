@@ -24,6 +24,7 @@ from typing import Any, Callable
 from PIL import Image, ImageTk
 
 from . import __version__
+from .i18n import get_language, set_language, tr, translate_widget_tree
 from .engine import (
     ACCOUNT_TYPES,
     CURRENCIES,
@@ -260,10 +261,10 @@ class ClearBudgetDesktopApp:
         self._error("Unexpected Error", f"{exc.__name__}: {val}")
 
     def _info(self, title: str, msg: str, parent: tk.Misc | None = None) -> None:
-        sera_message_box(parent or self.root, self.prefs, title, msg, kind="info", buttons="ok")
+        sera_message_box(parent or self.root, self.prefs, tr(title), tr(msg), kind="info", buttons="ok")
 
     def _error(self, title: str, msg: str, parent: tk.Misc | None = None) -> None:
-        sera_message_box(parent or self.root, self.prefs, title, msg, kind="error", buttons="ok")
+        sera_message_box(parent or self.root, self.prefs, tr(title), tr(msg), kind="error", buttons="ok")
 
     def _ask_yesno(
         self, title: str, msg: str, warning: bool = False, parent: tk.Misc | None = None
@@ -271,8 +272,8 @@ class ClearBudgetDesktopApp:
         return sera_message_box(
             parent or self.root,
             self.prefs,
-            title,
-            msg,
+            tr(title),
+            tr(msg),
             kind="warning" if warning else "question",
             buttons="yesno",
         )
@@ -280,7 +281,7 @@ class ClearBudgetDesktopApp:
     def _ask_string(
         self, title: str, prompt: str, initial: str = "", show: str = "", parent: tk.Misc | None = None
     ) -> str | None:
-        return sera_input_box(parent or self.root, self.prefs, title, prompt, initial=initial, show=show)
+        return sera_input_box(parent or self.root, self.prefs, tr(title), tr(prompt), initial=initial, show=show)
 
     def _ask_amount_and_currency(
         self,
@@ -611,7 +612,7 @@ class ClearBudgetDesktopApp:
 
         anchor = parent or self.root
         win = tk.Toplevel(self.root)
-        win.title(title)
+        win.title(tr(title))
         win.configure(bg=BG)
         win.resizable(resizable, resizable)
         win.transient(anchor if isinstance(anchor, (tk.Tk, tk.Toplevel)) else self.root)
@@ -619,6 +620,8 @@ class ClearBudgetDesktopApp:
             win.grab_set()
         center_window_on_parent(win, self.root, width, height)
         apply_windows_dwm_chrome(win, self.prefs)
+        if get_language() == "es":
+            win.after_idle(lambda w=win: translate_widget_tree(w))
 
         outer_card = RoundedCard(
             win,
@@ -885,6 +888,25 @@ class ClearBudgetDesktopApp:
         self._build_header()
         self._build_main_hub()
         apply_windows_dwm_chrome(self.root, self.prefs)
+        if get_language() == "es":
+            translate_widget_tree(self.root)
+
+    def _switch_language(self, lang: str) -> None:
+        """Toggle UI language between English ('en') and Español ('es') live."""
+        if get_language() == lang:
+            return
+        set_language(lang)
+        # Close open non-modal singleton popups so they re-open cleanly in the new language
+        for _k, w in list(self._singleton_windows.items()):
+            try:
+                if w.winfo_exists():
+                    w.destroy()
+            except Exception:
+                pass
+        self._singleton_windows.clear()
+        self._open_refreshers.clear()
+        self._build_ui_shell()
+        self.refresh_all()
 
     def _build_header(self) -> None:
         """Minimal SERA top bar + centered Welcome title & thin divider (pure BG, no nested boxes)."""
@@ -929,6 +951,28 @@ class ClearBudgetDesktopApp:
         )
         fx_main_lbl.pack(side="left", padx=(0, 10))
         fx_main_lbl.bind("<Button-1>", lambda _e: self._edit_fx_rate_dialog(parent=self.root))
+
+        # EN | ES Language Toggle Pill (matches ClearPDF & NoAnchors suite)
+        cur_lang = get_language()
+        lang_box = tk.Frame(right, bg=SURFACE2, padx=2, pady=1, highlightthickness=1, highlightbackground=CTRL_BORDER)
+        lang_box.pack(side="left", padx=(0, 8))
+        for code, lbl in (("en", "EN"), ("es", "ES")):
+            active = cur_lang == code
+            tk.Button(
+                lang_box,
+                text=lbl,
+                bg=ACCENT if active else SURFACE2,
+                fg=BG if active else MUTED,
+                activebackground=ACCENT,
+                activeforeground=BG,
+                relief="flat",
+                bd=0,
+                padx=5,
+                pady=0,
+                font=self._font(-2, bold=True),
+                cursor="hand2",
+                command=lambda c=code: self._switch_language(c),
+            ).pack(side="left")
 
         help_main_lbl = tk.Label(
             right, text="? Help", bg=BG, fg=ACCENT, font=self._font(-1, bold=True), cursor="hand2"
@@ -1378,7 +1422,7 @@ class ClearBudgetDesktopApp:
     def refresh_all(self) -> None:
         self.month_var.set(today_iso()[:7])
         if hasattr(self, "_fx_rate_label_var"):
-            self._fx_rate_label_var.set(f"X-Rate: €1 = ${get_eur_to_usd_rate(self.data):.4f}  [Edit]")
+            self._fx_rate_label_var.set(tr(f"X-Rate: €1 = ${get_eur_to_usd_rate(self.data):.4f}  [Edit]"))
         trip = str(self.data["settings"].get("activeTripTag", "")).strip()
         if trip:
             self.trip_badge.config(text=f"Trip: #{trip}")
@@ -1395,6 +1439,8 @@ class ClearBudgetDesktopApp:
             try:
                 if win.winfo_exists():
                     fn()
+                    if get_language() == "es":
+                        translate_widget_tree(win)
                     alive.append((win, fn))
             except Exception:
                 pass

@@ -500,10 +500,12 @@ def test_sera_display_theme_presets_and_normalization() -> None:
 
 def test_desktop_gui_startup_smoke(tmp_path: Path, monkeypatch) -> None:
     import tkinter as tk
-    from clearbudget_app import gui
+    from clearbudget_app import gui, i18n
     from clearbudget_app.theme import RoundedCard, RoundedDropdown
 
     monkeypatch.setattr(gui, "get_default_vault_dir", lambda: tmp_path)
+    monkeypatch.setattr(i18n, "_lang_config_path", lambda: tmp_path / "language.json")
+    i18n.set_language("en")
     try:
         root = tk.Tk()
     except tk.TclError:
@@ -2029,6 +2031,30 @@ def test_heic_receipt_image_preprocessing(tmp_path: Path) -> None:
         assert ocr_png.exists() and ocr_png.stat().st_size > 100
     finally:
         ocr_png.unlink(missing_ok=True)
+
+
+def test_bilingual_en_es_i18n(tmp_path: Path, monkeypatch) -> None:
+    """EN / ES toggle persists locally and translates menus, KPIs, categories, and banners."""
+    from clearbudget_app import i18n
+
+    monkeypatch.setattr(i18n, "_lang_config_path", lambda: tmp_path / "language.json")
+    i18n.set_language("en")
+    assert i18n.get_language() == "en"
+    assert i18n.tr("BUDGET SHEET") == "BUDGET SHEET"
+    assert i18n.tr("3940  Tires") == "3940  Tires"
+
+    i18n.set_language("es")
+    assert i18n.get_language() == "es"
+    assert i18n.tr("BUDGET SHEET") == "HOJA DE PRESUPUESTO"
+    assert i18n.tr("ROTH IRA STOCKS") == "ACCIONES ROTH IRA"
+    assert i18n.tr("3940  Tires") == "3940  Neumáticos / Ruedas"
+    assert i18n.tr("Interim (5)") == "Provisional (5)"
+    assert i18n.tr("NET WORTH: $100.00") == "PATRIMONIO NETO: $100.00"
+    assert (tmp_path / "language.json").exists()
+
+    i18n.set_language("en")
+    assert i18n.get_language() == "en"
+    assert i18n.tr("BUDGET SHEET") == "BUDGET SHEET"
 
 
 
