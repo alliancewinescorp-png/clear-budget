@@ -2015,8 +2015,8 @@ def _parse_csv(
             continue
         tx_type = "income" if signed > 0 else "expense"
         abs_amt = round_money(abs(signed))
-        ihash = compute_import_hash(d_str, merchant, abs_amt, tx_type)
 
+        action_val = str(cols[action_col]).strip().lower() if (action_col != -1 and action_col < len(cols)) else ""
         code_val = cols[cat_code_col] if (cat_code_col != -1 and cat_code_col < len(cols)) else ""
         cat_name_val = cols[cat_name_col] if (cat_name_col != -1 and cat_name_col < len(cols)) else ""
         inc_resolved = _resolve_csv_income_kind(code_val, cat_name_val) if tx_type == "income" else None
@@ -2027,11 +2027,21 @@ def _parse_csv(
             inc_kind = ""
             resolved_cat = _resolve_csv_category(code_val, cat_name_val, categories, code_to_cat_id, tx_type)
             has_explicit_cat = bool(resolved_cat)
+            # If this is a positive merchant Return / Refund / Visa Credit / Adjustment tagged with an
+            # expense category (e.g. 3940 Tires, 3750 Tools, 3130 Groceries), treat it as `expense_refund`
+            # so it shows right inside that category's drill-down AND subtracts from the category total!
+            is_merchant_return = (
+                tx_type == "income"
+                and resolved_cat is not None
+                and any(k in action_val for k in ("return", "refund", "visa credit", "adjustment"))
+            )
+            if is_merchant_return:
+                tx_type = "expense_refund"
             cat_id = resolved_cat or match_category_by_rules(
                 merchant, rules, categories, "cat_income_other" if tx_type == "income" else "cat_other"
             )
 
-        action_val = str(cols[action_col]).strip().lower() if (action_col != -1 and action_col < len(cols)) else ""
+        ihash = compute_import_hash(d_str, merchant, abs_amt, "income" if tx_type == "expense_refund" else tx_type)
         pm = "debit" if ("visa purchase" in action_val or "visa credit" in action_val or "debit" in action_val) else ""
         cur_val = cols[cur_col] if (cur_col != -1 and cur_col < len(cols)) else ""
         detected_cur = _detect_currency_from_raw(raw_amt_str, cur_val)
@@ -2508,6 +2518,11 @@ def compute_cash_flow_summary(
         elif tx_type == "card_payment":
             # Cash leaves checking to pay down credit card debt (not double-counted as category expense)
             all_net -= amt
+        elif tx_type == "expense_refund":
+            if not cc_id:
+                all_net += amt
+            if tx["date"].startswith(mk):
+                expenses -= amt
         else:
             # Only non-credit-card expenses reduce checking cash immediately
             if not cc_id:
@@ -2672,7 +2687,7 @@ def compute_credit_card_summary(
         if not cid:
             continue
         amt = float(tx.get("amount", 0.0))
-        if tx.get("type") == "card_payment":
+        if tx.get("type") in ("card_payment", "expense_refund"):
             payments_map[cid] = payments_map.get(cid, 0.0) + amt
         elif tx.get("type") == "expense":
             charges_map[cid] = charges_map.get(cid, 0.0) + amt
@@ -2819,7 +2834,7 @@ def compute_account_balances(data: dict[str, Any]) -> dict[str, Any]:
             tx_cur = get_tx_currency(tx, data)
             tx_rate = float(tx.get("fxEurToUsd") or eur_to_usd)
             amt = convert_currency(float(tx.get("amount", 0.0)), tx_cur, acct_cur, tx_rate)
-            if tx.get("type") == "income":
+            if tx.get("type") in ("income", "expense_refund"):
                 deposits += amt
             else:
                 withdrawals += amt
@@ -2870,7 +2885,7 @@ def compute_account_balances(data: dict[str, Any]) -> dict[str, Any]:
                 tx_cur = get_tx_currency(tx, data)
                 tx_rate = float(tx.get("fxEurToUsd") or eur_to_usd)
                 amt = convert_currency(float(tx.get("amount", 0.0)), tx_cur, vault_cur, tx_rate)
-                if tx.get("type") == "income":
+                if tx.get("type") in ("income", "expense_refund"):
                     unattached_cash += amt
                 else:
                     unattached_cash -= amt
@@ -3304,7 +3319,7 @@ def export_transactions_csv(
             ]
         )
         for t in txs:
-            signed = float(t["amount"]) if t["type"] in ("income", "card_payment") else -float(t["amount"])
+            signed = float(t["amount"]) if t["type"] in ("income", "card_payment", "expense_refund") else -float(t["amount"])
             if t.get("creditCardId"):
                 acct = cc_map.get(t["creditCardId"], "Credit Card")
             elif t.get("bankId"):
@@ -4321,6 +4336,7 @@ def compute_budget_pnl_sheet(
     data: dict[str, Any],
     period_mode: str = "monthly",
     month_key: str | None = None,
+    exclude_stocks: bool = False,
 ) -> dict[str, Any]:
     """
     Builds a classic Profit & Loss style Budget Sheet:
@@ -4450,7 +4466,7 @@ def compute_budget_pnl_sheet(
         if "social security" in s or "pension" in s:
             return "Social Security / Pension"
         if "interest" in s or "dividend" in s:
-            return "Interests"
+            return "Interest / Dividends"
         if "rent" in s:
             return "Rents"
         if "stock sale" in s and "ira" in s:
@@ -4462,7 +4478,7 @@ def compute_budget_pnl_sheet(
     core_income_order = [
         "Pay",
         "Social Security / Pension",
-        "Interests",
+        "Interest / Dividends",
         "Rents",
         "Stock Sales (Brokerage)",
         "Stock Sales (IRA)",
@@ -4546,10 +4562,17 @@ def compute_budget_pnl_sheet(
     for i, g in enumerate(income_category_rows):
         g["accountCode"] = str(1000 + (i + 1) * 10)
 
-    tot_inc_bud = round_money(sum(r["budgeted"] for r in fixed_income_rows))
-    tot_inc_act = round_money(
-        sum(r["actual"] for r in fixed_income_rows) + sum(r["actual"] for r in one_time_income_rows)
-    )
+    if exclude_stocks:
+        income_category_rows = [
+            g for g in income_category_rows if "stock sale" not in str(g.get("name", "")).lower()
+        ]
+        tot_inc_bud = round_money(sum(r["budgeted"] for r in income_category_rows))
+        tot_inc_act = round_money(sum(r["actual"] for r in income_category_rows))
+    else:
+        tot_inc_bud = round_money(sum(r["budgeted"] for r in fixed_income_rows))
+        tot_inc_act = round_money(
+            sum(r["actual"] for r in fixed_income_rows) + sum(r["actual"] for r in one_time_income_rows)
+        )
     tot_inc_var = round_money(tot_inc_act - tot_inc_bud)
 
     # --- SECTION 2: EXPENSES GROUPED BY CATEGORY (1 row per type, normalized to USD) ---
@@ -4557,13 +4580,15 @@ def compute_budget_pnl_sheet(
     spent_by_cat: dict[str, float] = {}
     count_by_cat: dict[str, int] = {}
     for tx in active_txs:
-        if tx.get("type") != "expense":
+        tx_t = tx.get("type")
+        if tx_t not in ("expense", "expense_refund"):
             continue
         cid = str(tx.get("categoryId") or "cat_other")
         tx_cur = get_tx_currency(tx, data)
         tx_rate = float(tx.get("fxEurToUsd") or fx_pnl)
         amt_usd = convert_currency(float(tx.get("amount", 0.0)), tx_cur, "USD", tx_rate)
-        spent_by_cat[cid] = round_money(spent_by_cat.get(cid, 0.0) + amt_usd)
+        delta_usd = -amt_usd if tx_t == "expense_refund" else amt_usd
+        spent_by_cat[cid] = round_money(spent_by_cat.get(cid, 0.0) + delta_usd)
         count_by_cat[cid] = count_by_cat.get(cid, 0) + 1
 
     expense_cats = sorted(
@@ -4685,6 +4710,11 @@ def compute_budget_pnl_sheet(
         )
 
     # Build the 5 Budget Statement Regular Expense sub-groups (3100 GENERAL, 3300 TAXES, 3500 INSURANCE, 3700 HOME, 3900 VEHICLE)
+    def _is_stock_purchase_row(r: dict[str, Any]) -> bool:
+        rid = str(r.get("id") or "")
+        rnm = str(r.get("name") or "").lower()
+        return rid in ("cat_stock_purchases_brokerage", "cat_stock_purchases_ira", "cat_stock_purchases") or "stock purchase" in rnm
+
     regular_expense_groups: list[dict[str, Any]] = []
     for g_idx, (g_key, g_title, g_sub_lbl) in enumerate(BUDGET_REGULAR_GROUPS):
         g_base = BUDGET_REGULAR_GROUP_CODES.get(g_key, 4100 + g_idx * 200)
@@ -4692,6 +4722,8 @@ def compute_budget_pnl_sheet(
         g_rows.sort(key=lambda r: (_REGULAR_ORDER_BY_ID.get(r["id"], 999), str(r["name"]).lower()))
         for r_idx, r in enumerate(g_rows):
             r["accountCode"] = str(g_base + (r_idx + 1) * 10)
+        if exclude_stocks:
+            g_rows = [r for r in g_rows if not _is_stock_purchase_row(r)]
         g_bud = round_money(sum(r["budgeted"] for r in g_rows))
         g_act = round_money(sum(r["actual"] for r in g_rows))
         regular_expense_groups.append(
@@ -4706,6 +4738,9 @@ def compute_budget_pnl_sheet(
                 "totalVariance": round_money(g_bud - g_act),
             }
         )
+
+    if exclude_stocks:
+        regular_expense_rows = [r for r in regular_expense_rows if not _is_stock_purchase_row(r)]
 
     tot_fx_bud = round_money(sum(r["budgeted"] for r in fixed_expense_rows))
     tot_fx_act = round_money(sum(r["actual"] for r in fixed_expense_rows))
@@ -4946,7 +4981,7 @@ def get_budget_row_transactions(
         if "social security" in s or "pension" in s:
             return "Social Security / Pension"
         if "interest" in s or "dividend" in s:
-            return "Interests"
+            return "Interest / Dividends"
         if "rent" in s:
             return "Rents"
         if "stock sale" in s and "ira" in s:
@@ -4985,10 +5020,10 @@ def get_budget_row_transactions(
                     }
                 )
         elif item_id:
-            out = [t for t in active_txs if t.get("type") == "expense" and str(t.get("categoryId") or "cat_other") == item_id]
+            out = [t for t in active_txs if t.get("type") in ("expense", "expense_refund") and str(t.get("categoryId") or "cat_other") == item_id]
         else:
             seen_ids = {c["id"] for c in data.get("categories", []) if not c.get("deletedAt") and c.get("kind", "expense") == "expense"}
-            out = [t for t in active_txs if t.get("type") == "expense" and str(t.get("categoryId") or "cat_other") not in seen_ids]
+            out = [t for t in active_txs if t.get("type") in ("expense", "expense_refund") and str(t.get("categoryId") or "cat_other") not in seen_ids]
     else:
         target_lbl = _canon_inc(item_name).lower()
         fi_kind_by_id = {
@@ -5033,6 +5068,7 @@ def compute_period_comparison(
     year: int | None = None,
     month: int | None = None,
     quarter: int | None = None,
+    exclude_stocks: bool = False,
 ) -> dict[str, Any]:
     """
     Compares a selected period (Monthly, Quarterly, or Annual) against the
@@ -5067,7 +5103,7 @@ def compute_period_comparison(
         col_labels = [f"{y}" for y in years]
         title = f"Yr / Yr Comparison  ·  {years[0]} vs {years[1]} vs {years[2]}"
 
-    pnls = [compute_budget_pnl_sheet(data, period_mode=m_mode, month_key=mk) for mk in mk_list]
+    pnls = [compute_budget_pnl_sheet(data, period_mode=m_mode, month_key=mk, exclude_stocks=exclude_stocks) for mk in mk_list]
 
     def _delta_pack(v0: float, v1: float, v2: float) -> dict[str, Any]:
         d = round_money(v0 - v1)

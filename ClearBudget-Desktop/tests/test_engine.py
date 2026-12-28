@@ -1697,6 +1697,12 @@ def test_four_cash_categories_individual_brokerage_ira_stock_trades_and_budget_d
     assert reg_map["cat_stock_purchases_ira"] == 800.0
     assert reg_map["cat_groceries"] == 100.0
 
+    # Verify Living-Only mode (exclude_stocks=True) excludes Stock Sales & Stock Purchases cleanly
+    pnl_living = compute_budget_pnl_sheet(data, period_mode="monthly", month_key="2026-12", exclude_stocks=True)
+    assert all("stock sale" not in r["name"].lower() for r in pnl_living["incomeCategoryRows"])
+    assert all("stock purchase" not in r["name"].lower() for r in pnl_living["regularExpenseRows"])
+    assert pnl_living["totalExpenseActual"] == 100.0  # Only Groceries ($100), no $500+$800 stock buys!
+
     # Verify Budget Sheet drill-down returns the exact entries adding up to Groceries ($100) and Stock Sales (IRA) ($300)
     groc_items = get_budget_row_transactions(data, "regular_expense", item_id="cat_groceries", period_mode="monthly", month_key="2026-12")
     assert {t["id"] for t in groc_items} == {"tx_cash_groc", "tx_bank_groc"}
@@ -1827,12 +1833,39 @@ def test_brokerage_debit_csv_apostrophe_codes_and_currency(tmp_path: Path) -> No
     assert by_desc["SAMPLE HARDWARE STORE"]["categoryId"] == "cat_tools_custom"
 
     assert by_desc["SAMPLE SERVICE FEE REFUND"]["amount"] == 24.83
-    assert by_desc["SAMPLE SERVICE FEE REFUND"]["type"] == "income"
+    assert by_desc["SAMPLE SERVICE FEE REFUND"]["type"] == "expense_refund"
     assert by_desc["SAMPLE SERVICE FEE REFUND"]["categoryId"] == "cat_fees"
 
     assert by_desc["SAMPLE CORNER SHOP"]["categoryId"] == "cat_other"
     assert by_desc["SAMPLE STORAGE UNIT"]["categoryId"] == "cat_housing"
     assert by_desc["SAMPLE AUTO SHOP"]["categoryId"] == "cat_vehicle_maint"
+
+    # Verify CC Return / Refund nets inside its expense category (e.g. 3940 Tires) & appears in drill-down!
+    cc_ret_csv = tmp_path / "sample_cc_return.csv"
+    cc_ret_csv.write_text(
+        '"Date","Action","Description","Category Code","Category","Currency","Amount"\n'
+        '"06/16/2026","Sale","SAMPLE TIRE SHOP","3940","Tires","USD","-364.14"\n'
+        '"06/17/2026","Return","SAMPLE TIRE SHOP","3940","Tires","USD","363.36"\n'
+        '"06/17/2026","Sale","SAMPLE TIRE SHOP","3940","Tires","USD","-751.22"\n',
+        encoding="utf-8",
+    )
+    cc_rows = parse_bank_statement_file(cc_ret_csv, data["rules"], data["categories"], data["transactions"], is_credit_card=True)
+    for i, r in enumerate(cc_rows):
+        data["transactions"].append(
+            {
+                "id": f"ccr_{i}", "date": r["date"], "merchant": r["merchant"], "amount": r["amount"],
+                "type": r["type"], "categoryId": r["categoryId"], "currency": "USD", "creditCardId": "cc_test",
+                "updatedAt": i + 1, "deviceId": data["settings"]["deviceId"],
+            }
+        )
+    from clearbudget_app.engine import compute_budget_pnl_sheet, get_budget_row_transactions
+
+    pnl_ret = compute_budget_pnl_sheet(data, period_mode="annual", month_key="2026-12")
+    tires_row = next(r for r in pnl_ret["regularExpenseRows"] if r["id"] == "cat_tires")
+    assert tires_row["actual"] == 752.00  # 364.14 + 751.22 - 363.36
+    drill = get_budget_row_transactions(data, "regular_expense", item_id="cat_tires", period_mode="annual", month_key="2026-12")
+    assert len(drill) == 3
+    assert any(t["type"] == "expense_refund" and t["amount"] == 363.36 for t in drill)
 
     # Also verify 1000-series Income Codes (1030 Interest/Dividends, 1050 Stock Sales Brokerage, 1070 Refunds)
     inc_csv = tmp_path / "sample_income.csv"

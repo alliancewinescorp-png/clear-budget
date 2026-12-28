@@ -2339,9 +2339,24 @@ class ClearBudgetDesktopApp:
         period_lbl.pack(side="left", padx=(0, 6))
         self._btn(ctrl, "▶", lambda: shift_month(1), small=True).pack(side="left", padx=(0, 12))
 
+        excl_stocks_var = tk.BooleanVar(value=False)
+
         tk.Checkbutton(
             ctrl,
-            text="Show $0 categories",
+            text="Living Only (Excl. Stocks)",
+            variable=excl_stocks_var,
+            command=lambda: refresh_sheet(),
+            bg=BG,
+            fg=ACCENT,
+            selectcolor=BG,
+            activebackground=BG,
+            activeforeground=FG,
+            font=self._font(-1, bold=True),
+        ).pack(side="left", padx=(0, 8))
+
+        tk.Checkbutton(
+            ctrl,
+            text="Show $0",
             variable=show_zero_var,
             command=lambda: refresh_sheet(),
             bg=BG,
@@ -2444,8 +2459,12 @@ class ClearBudgetDesktopApp:
             row_meta.clear()
             sym = "$"
             fx = get_eur_to_usd_rate(self.data)
-            pnl = compute_budget_pnl_sheet(self.data, period_mode=state["mode"], month_key=state["month_key"])
-            period_lbl.config(text=f"USD $  ·  {pnl['periodLabel']}")
+            excl_stk = bool(excl_stocks_var.get())
+            pnl = compute_budget_pnl_sheet(
+                self.data, period_mode=state["mode"], month_key=state["month_key"], exclude_stocks=excl_stk
+            )
+            living_tag = "  ·  Living Only" if excl_stk else ""
+            period_lbl.config(text=f"USD $  ·  {pnl['periodLabel']}{living_tag}")
             show_z = bool(show_zero_var.get())
 
             # Update 3 Budget Statement KPI cards (USD primary + EUR equivalent)
@@ -3108,6 +3127,7 @@ class ClearBudgetDesktopApp:
             "quarter": ((int(today[5:7]) - 1) // 3) + 1,
         }
         show_zero_var = tk.BooleanVar(value=False)
+        cmp_excl_stocks_var = tk.BooleanVar(value=False)
 
         ctrl_wrap = self._card(body, bg=BG, border_color=CTRL_BORDER, parent_bg=SURFACE)
         ctrl_wrap.pack(fill="x", pady=(0, 8))
@@ -3172,6 +3192,18 @@ class ClearBudgetDesktopApp:
             activeforeground=FG,
             font=self._font(-1),
         ).pack(side="right", padx=(0, 6))
+        tk.Checkbutton(
+            ctrl,
+            text="Living Only (Excl. Stocks)",
+            variable=cmp_excl_stocks_var,
+            command=lambda: refresh_cmp(),
+            bg=BG,
+            fg=ACCENT,
+            selectcolor=BG,
+            activebackground=BG,
+            activeforeground=FG,
+            font=self._font(-1, bold=True),
+        ).pack(side="right", padx=(6, 6))
 
         # 3 Summary KPI cards
         kpi_row = tk.Frame(body, bg=SURFACE)
@@ -3243,6 +3275,7 @@ class ClearBudgetDesktopApp:
                 year=c_state["year"],
                 month=c_state["month"],
                 quarter=c_state["quarter"],
+                exclude_stocks=bool(cmp_excl_stocks_var.get()),
             )
             last_comp.clear()
             last_comp.update(comp)
@@ -3444,7 +3477,8 @@ class ClearBudgetDesktopApp:
             fx = get_eur_to_usd_rate(self.data)
             tot_usd = round_money(
                 sum(
-                    convert_currency(
+                    (-1.0 if (not is_income and t.get("type") == "expense_refund") else 1.0)
+                    * convert_currency(
                         float(t.get("amount", 0.0)),
                         get_tx_currency(t, self.data),
                         "USD",
@@ -3468,11 +3502,12 @@ class ClearBudgetDesktopApp:
                     acct = format_account_label(bank_by_id[tx["bankId"]])
                 else:
                     acct = str(tx.get("paymentLabel") or t_kind)
-                st = "Interim" if tx.get("verificationStatus") == "interim" else "Verified ✓"
+                is_ref = tx.get("type") == "expense_refund"
+                st = "Refund / Credit ✓" if is_ref else ("Interim" if tx.get("verificationStatus") == "interim" else "Verified ✓")
                 tx_sym = symbol_from_currency_code(get_tx_currency(tx, self.data))
                 amt_txt = (
                     f"+{format_money(tx.get('amount', 0.0), tx_sym)}"
-                    if is_income
+                    if (is_income or is_ref)
                     else f"-{format_money(tx.get('amount', 0.0), tx_sym)}"
                 )
                 tree.insert(
@@ -3772,7 +3807,7 @@ class ClearBudgetDesktopApp:
                 "IRA": 0.0,
             }
             for tx in self.data.get("transactions", []):
-                if tx.get("deletedAt") or tx.get("type") != "expense":
+                if tx.get("deletedAt") or tx.get("type") not in ("expense", "expense_refund"):
                     continue
                 chan = self._classify_tx_channel(tx, bank_by_id, card_by_id)
                 cname = cat_map.get(tx.get("categoryId", ""), "Misc")
@@ -3793,10 +3828,17 @@ class ClearBudgetDesktopApp:
                 fx = get_eur_to_usd_rate(self.data)
                 tx_cur = get_tx_currency(tx, self.data)
                 tx_sym = symbol_from_currency_code(tx_cur)
+                is_ref = tx.get("type") == "expense_refund"
                 amt = round_money(float(tx.get("amount", 0.0)))
                 amt_usd = convert_currency(amt, tx_cur, "USD", float(tx.get("fxEurToUsd") or fx))
-                by_chan[chan] = round_money(by_chan.get(chan, 0.0) + amt_usd)
-                merch_disp = f"{tx.get('merchant', '')} [Interim]" if tx.get("verificationStatus") == "interim" else tx.get("merchant", "")
+                signed_usd = -amt_usd if is_ref else amt_usd
+                by_chan[chan] = round_money(by_chan.get(chan, 0.0) + signed_usd)
+                if is_ref:
+                    merch_disp = f"{tx.get('merchant', '')} [Refund]"
+                elif tx.get("verificationStatus") == "interim":
+                    merch_disp = f"{tx.get('merchant', '')} [Interim]"
+                else:
+                    merch_disp = tx.get("merchant", "")
                 enriched.append(
                     {
                         "tx": tx,
@@ -3810,8 +3852,9 @@ class ClearBudgetDesktopApp:
                         "category": cname.lower(),
                         "cat_disp": cname,
                         "amount": amt,
+                        "is_refund": is_ref,
                         "amt_sym": tx_sym,
-                        "amt_usd": amt_usd,
+                        "amt_usd": signed_usd,
                         "receipt": "yes" if tx.get("receiptId") else "no",
                         "rcpt_disp": "Yes" if tx.get("receiptId") else "—",
                     }
@@ -3902,7 +3945,7 @@ class ClearBudgetDesktopApp:
                         r["chan_disp"],
                         r["acct_disp"],
                         r["cat_disp"],
-                        f"-{format_money(r['amount'], r['amt_sym'])}",
+                        f"+{format_money(r['amount'], r['amt_sym'])}" if r.get("is_refund") else f"-{format_money(r['amount'], r['amt_sym'])}",
                         r["rcpt_disp"],
                     ),
                 )
@@ -9350,6 +9393,7 @@ class ClearBudgetDesktopApp:
                     and r.get("hasExplicitCategory")
                     and (
                         matched_tx.get("categoryId") != r["categoryId"]
+                        or (r.get("type") == "expense_refund" and matched_tx.get("type") != "expense_refund")
                         or (r.get("incomeKind") and matched_tx.get("incomeKind") != r["incomeKind"])
                         or (r.get("currency") and matched_tx.get("currency") != r["currency"])
                     )
