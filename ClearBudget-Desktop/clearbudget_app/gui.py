@@ -1301,12 +1301,14 @@ class ClearBudgetDesktopApp:
             bank_tot = acct_bal.get("cashInBankTotal", 0.0)
             brok_tot = acct_bal.get("cashInBrokerageTotal", 0.0)
             ira_tot = acct_bal.get("cashInIraTotal", 0.0)
+            roth_tot = acct_bal.get("rothIraTotal", 0.0)
             summary_lbl.config(
                 text=(
                     f"Cash in Hand: {format_money(cash_hand, sym)}   ·   "
-                    f"Cash in Bank: {format_money(bank_tot, sym)}   ·   "
-                    f"Cash in Brokerage: {format_money(brok_tot, sym)}   ·   "
-                    f"Cash in IRA: {format_money(ira_tot, sym)}   ·   "
+                    f"Bank: {format_money(bank_tot, sym)}   ·   "
+                    f"Brokerage: {format_money(brok_tot, sym)}   ·   "
+                    f"IRA: {format_money(ira_tot, sym)}   ·   "
+                    f"Roth IRA: {format_money(roth_tot, sym)}   ·   "
                     f"CC Debt: {format_money(cc_sum['totalDebt'], sym)}"
                 )
             )
@@ -1723,7 +1725,7 @@ class ClearBudgetDesktopApp:
             cur_val = float(self.data.get("settings", {}).get("iraStocksApprox", 0.0))
             new_val = self._ask_float(
                 "Edit IRA Stocks (Approx.)",
-                f"Approximate total IRA Stocks value ({self._sym().strip()}, 0.00 allowed):",
+                f"Approximate total IRA Stocks value ($, 0.00 allowed):",
                 initial=max(0.0, cur_val),
                 min_val=0.0,
                 parent=win,
@@ -1732,55 +1734,89 @@ class ClearBudgetDesktopApp:
                 return
             self.data.setdefault("settings", {})["iraStocksApprox"] = round_money(new_val)
             self.data["settings"]["updatedAt"] = now_ms()
-            self.persist(f"Updated IRA Stocks (Approx.) to {format_money(new_val, self._sym())}.")
+            self.persist(f"Updated IRA Stocks (Approx.) to {format_money(new_val, '$')}.")
 
-        # 2 rows x 4 clean balance cards:
-        # Row 1: CASH IN HAND [Edit] | CASH IN BANK (CHECKING) | SAVINGS & CDs | CC DEBT
-        # Row 2: BROKERAGE CASH | BROKERAGE STOCKS (APPROX.) [Edit] | IRA CASH | IRA STOCKS (APPROX.) [Edit]
-        kpi_grid = tk.Frame(body, bg=SURFACE)
-        kpi_grid.pack(fill="x", pady=(0, 8))
+        def edit_roth_ira_cash() -> None:
+            _edit_account_group_balance(
+                "Roth IRA Cash",
+                ("Roth IRA",),
+                default_name="Roth IRA Cash",
+                default_type="Roth IRA",
+            )
+
+        def edit_roth_ira_stocks() -> None:
+            cur_val = float(self.data.get("settings", {}).get("rothIraStocksApprox", 0.0))
+            new_val = self._ask_float(
+                "Edit Roth IRA Stocks (Approx.)",
+                "Approximate total Roth IRA Stocks value ($, 0.00 allowed):",
+                initial=max(0.0, cur_val),
+                min_val=0.0,
+                parent=win,
+            )
+            if new_val is None:
+                return
+            self.data.setdefault("settings", {})["rothIraStocksApprox"] = round_money(new_val)
+            self.data["settings"]["updatedAt"] = now_ms()
+            self.persist(f"Updated Roth IRA Stocks (Approx.) to {format_money(new_val, '$')}.")
+
+        # Row 0 (4 Banking/Credit cards): CASH IN HAND | CASH IN BANK | SAVINGS & CDs | CC DEBT
+        # Row 1 (6 Investment cards): BROKERAGE CASH | BROKERAGE STOCKS | IRA CASH | IRA STOCKS | ROTH IRA CASH | ROTH IRA STOCKS
+        kpi_row0 = tk.Frame(body, bg=SURFACE)
+        kpi_row0.pack(fill="x", pady=(0, 6))
         for i in range(4):
-            kpi_grid.columnconfigure(i, weight=1, uniform="ov_kpi")
+            kpi_row0.columnconfigure(i, weight=1, uniform="ov_kpi0")
+
+        kpi_row1 = tk.Frame(body, bg=SURFACE)
+        kpi_row1.pack(fill="x", pady=(0, 8))
+        for i in range(6):
+            kpi_row1.columnconfigure(i, weight=1, uniform="ov_kpi1")
 
         kpi_labels: dict[str, tuple[tk.Label, tk.Label]] = {}
-        bal_specs: list[tuple[int, int, str, str, str, str, Any]] = [
-            (0, 0, "cash_hand", "CASH IN HAND", ACCENT, ACCENT, edit_cash_in_hand),
-            (0, 1, "cash", "CASH IN BANK (CHECKING)", ACCENT, ACCENT, edit_checking_balance),
-            (0, 2, "cds", "SAVINGS & CDs", CTRL_BORDER, FG, edit_savings_cds_balance),
-            (0, 3, "cc_debt", "CC DEBT (CYCLE / TOTAL)", CTRL_BORDER, WARN, edit_cc_debt_balance),
-            (1, 0, "brokerage", "BROKERAGE CASH", CTRL_BORDER, BORDER, edit_brokerage_cash),
-            (1, 1, "brokerage_stocks", "BROKERAGE STOCKS (APPROX.)", CTRL_BORDER, BORDER, edit_brokerage_stocks),
-            (1, 2, "ira", "IRA CASH", CTRL_BORDER, BORDER, edit_ira_cash),
-            (1, 3, "ira_stocks", "IRA STOCKS (APPROX.)", CTRL_BORDER, BORDER, edit_ira_stocks),
+        row0_specs: list[tuple[int, str, str, str, str, Any]] = [
+            (0, "cash_hand", "CASH IN HAND", ACCENT, ACCENT, edit_cash_in_hand),
+            (1, "cash", "CASH IN BANK (CHECKING)", ACCENT, ACCENT, edit_checking_balance),
+            (2, "cds", "SAVINGS & CDs", CTRL_BORDER, FG, edit_savings_cds_balance),
+            (3, "cc_debt", "CC DEBT (CYCLE / TOTAL)", CTRL_BORDER, WARN, edit_cc_debt_balance),
         ]
-        for r_idx, c_idx, key, title, b_col, val_col, edit_fn in bal_specs:
-            card_wrap = self._card(kpi_grid, bg=BG, border_color=b_col, parent_bg=SURFACE)
-            card_wrap.grid(
-                row=r_idx,
-                column=c_idx,
-                sticky="nsew",
-                padx=(0 if c_idx == 0 else 8, 0),
-                pady=(0 if r_idx == 0 else 6, 0),
-            )
+        row1_specs: list[tuple[int, str, str, str, str, Any]] = [
+            (0, "brokerage", "BROKERAGE CASH", CTRL_BORDER, BORDER, edit_brokerage_cash),
+            (1, "brokerage_stocks", "BROKERAGE STOCKS", CTRL_BORDER, BORDER, edit_brokerage_stocks),
+            (2, "ira", "IRA CASH", CTRL_BORDER, BORDER, edit_ira_cash),
+            (3, "ira_stocks", "IRA STOCKS", CTRL_BORDER, BORDER, edit_ira_stocks),
+            (4, "roth_ira", "ROTH IRA CASH", CTRL_BORDER, BORDER, edit_roth_ira_cash),
+            (5, "roth_ira_stocks", "ROTH IRA STOCKS", CTRL_BORDER, BORDER, edit_roth_ira_stocks),
+        ]
+
+        def _build_kpi_card(
+            parent_grid: tk.Frame, c_idx: int, key: str, title: str, b_col: str, val_col: str, edit_fn: Any, compact: bool = False
+        ) -> None:
+            card_wrap = self._card(parent_grid, bg=BG, border_color=b_col, parent_bg=SURFACE)
+            card_wrap.grid(row=0, column=c_idx, sticky="nsew", padx=(0 if c_idx == 0 else 6, 0))
             card = card_wrap.body
             hdr_r = tk.Frame(card, bg=BG)
-            hdr_r.pack(fill="x", padx=6, pady=(2, 1))
-            tk.Label(hdr_r, text=title, bg=BG, fg=MUTED, font=self._font(-2, bold=True)).pack(side="left")
+            hdr_r.pack(fill="x", padx=5, pady=(2, 1))
+            tk.Label(hdr_r, text=title, bg=BG, fg=MUTED, font=self._font(-3 if compact else -2, bold=True)).pack(side="left")
             if callable(edit_fn):
                 e_lbl = tk.Label(
-                    hdr_r, text="[Edit]", bg=BG, fg=BORDER, font=self._font(-2, bold=True), cursor="hand2"
+                    hdr_r, text="[Edit]", bg=BG, fg=BORDER, font=self._font(-3 if compact else -2, bold=True), cursor="hand2"
                 )
                 e_lbl.pack(side="right")
                 e_lbl.bind("<Button-1>", lambda _e, fn=edit_fn: fn())
-            val_lbl = tk.Label(card, text="$0.00", bg=BG, fg=val_col, font=self._font(5, bold=True), cursor="hand2")
-            val_lbl.pack(anchor="w", padx=6)
+            val_lbl = tk.Label(card, text="$0.00", bg=BG, fg=val_col, font=self._font(2 if compact else 5, bold=True), cursor="hand2")
+            val_lbl.pack(anchor="w", padx=5)
             if callable(edit_fn):
                 val_lbl.bind("<Button-1>", lambda _e, fn=edit_fn: fn())
             sub_lbl = tk.Label(
-                card, text="", bg=BG, fg=MUTED, font=self._font(-2), anchor="w", justify="left", wraplength=255
+                card, text="", bg=BG, fg=MUTED, font=self._font(-3 if compact else -2), anchor="w", justify="left", wraplength=175 if compact else 255
             )
-            sub_lbl.pack(anchor="w", padx=6, pady=(1, 2))
+            sub_lbl.pack(anchor="w", padx=5, pady=(1, 2))
             kpi_labels[key] = (val_lbl, sub_lbl)
+
+        for c_idx, key, title, b_col, val_col, edit_fn in row0_specs:
+            _build_kpi_card(kpi_row0, c_idx, key, title, b_col, val_col, edit_fn, compact=False)
+        for c_idx, key, title, b_col, val_col, edit_fn in row1_specs:
+            _build_kpi_card(kpi_row1, c_idx, key, title, b_col, val_col, edit_fn, compact=True)
+
         self.kpi_labels = kpi_labels
         self._edit_cash_in_hand = edit_cash_in_hand
         self._edit_checking_balance = edit_checking_balance
@@ -1790,10 +1826,12 @@ class ClearBudgetDesktopApp:
         self._edit_brokerage_stocks = edit_brokerage_stocks
         self._edit_ira_cash = edit_ira_cash
         self._edit_ira_stocks = edit_ira_stocks
+        self._edit_roth_ira_cash = edit_roth_ira_cash
+        self._edit_roth_ira_stocks = edit_roth_ira_stocks
 
         # Net Worth Banner (Liquid + Investments + Other Assets - CC Debt - Other Liabilities)
         def open_other_assets_liabilities_dialog() -> None:
-            dlg, d_out = self._create_themed_dialog("Net Worth — Other Assets & Liabilities", 740, 520, modal=True)
+            dlg, d_out = self._create_themed_dialog("Net Worth — Other Assets & Liabilities", 800, 520, modal=True)
             db = tk.Frame(d_out, bg=SURFACE)
             db.pack(fill="both", expand=True, padx=14, pady=12)
 
@@ -1865,47 +1903,41 @@ class ClearBudgetDesktopApp:
                 eb.pack(fill="both", expand=True, padx=14, pady=12)
 
                 tk.Label(eb, text="TYPE:", bg=SURFACE, fg=FG, font=self._font(-1, bold=True)).grid(row=0, column=0, sticky="w", pady=4)
-                k_dd = self._dropdown(eb, ["Asset (+)", "Liability / Debt (−)"], width=26)
-                k_dd.set("Asset (+)" if kind_key == "asset" else "Liability / Debt (−)")
-                k_dd.grid(row=0, column=1, sticky="ew", padx=(8, 0), pady=4)
+                k_var = tk.StringVar(value="Asset (+)" if kind_key == "asset" else "Liability / Debt (−)")
+                self._dropdown(eb, k_var, ["Asset (+)", "Liability / Debt (−)"], width=26).grid(
+                    row=0, column=1, sticky="ew", padx=(8, 0), pady=4
+                )
 
                 tk.Label(eb, text="NAME:", bg=SURFACE, fg=FG, font=self._font(-1, bold=True)).grid(row=1, column=0, sticky="w", pady=4)
-                n_ent = self._entry(eb, width=30)
-                if existing_obj:
-                    n_ent.insert(0, str(existing_obj.get("name", "")))
-                n_ent.grid(row=1, column=1, sticky="ew", padx=(8, 0), pady=4)
+                n_var = tk.StringVar(value=str(existing_obj.get("name", "")) if existing_obj else "")
+                self._entry(eb, n_var, width=30).grid(row=1, column=1, sticky="ew", padx=(8, 0), pady=4)
 
                 tk.Label(eb, text="VALUE:", bg=SURFACE, fg=FG, font=self._font(-1, bold=True)).grid(row=2, column=0, sticky="w", pady=4)
                 v_row = tk.Frame(eb, bg=SURFACE)
                 v_row.grid(row=2, column=1, sticky="ew", padx=(8, 0), pady=4)
-                v_ent = self._entry(v_row, width=16)
-                if existing_obj:
-                    v_ent.insert(0, f"{float(existing_obj.get('value', 0.0)):.2f}")
-                v_ent.pack(side="left", fill="x", expand=True)
-                c_dd = self._dropdown(v_row, ["USD ($)", "EUR (€)"], width=10)
-                c_dd.set("EUR (€)" if (existing_obj and existing_obj.get("currency") == "EUR") else "USD ($)")
-                c_dd.pack(side="left", padx=(6, 0))
+                v_var = tk.StringVar(value=f"{float(existing_obj.get('value', 0.0)):.2f}" if existing_obj else "")
+                self._entry(v_row, v_var, width=16).pack(side="left", fill="x", expand=True)
+                c_var = tk.StringVar(value="EUR (€)" if (existing_obj and existing_obj.get("currency") == "EUR") else "USD ($)")
+                self._dropdown(v_row, c_var, ["USD ($)", "EUR (€)"], width=10).pack(side="left", padx=(6, 0))
 
                 tk.Label(eb, text="NOTE:", bg=SURFACE, fg=FG, font=self._font(-1, bold=True)).grid(row=3, column=0, sticky="w", pady=4)
-                nt_ent = self._entry(eb, width=30)
-                if existing_obj:
-                    nt_ent.insert(0, str(existing_obj.get("note", "")))
-                nt_ent.grid(row=3, column=1, sticky="ew", padx=(8, 0), pady=4)
+                nt_var = tk.StringVar(value=str(existing_obj.get("note", "")) if existing_obj else "")
+                self._entry(eb, nt_var, width=30).grid(row=3, column=1, sticky="ew", padx=(8, 0), pady=4)
                 eb.columnconfigure(1, weight=1)
 
                 def save_item() -> None:
-                    nm = n_ent.get().strip()
+                    nm = n_var.get().strip()
                     if not nm:
-                        self._error("Missing Name", "Please enter a name (e.g. 2018 Toyota RAV4).", parent=ed)
+                        self._error("Missing Name", "Please enter a name (e.g. Roth IRA or Vehicle).", parent=ed)
                         return
                     try:
-                        val = round_money(max(0.0, float(v_ent.get().strip().replace(",", "").replace("$", "").replace("€", "") or "0")))
+                        val = round_money(max(0.0, float(v_var.get().strip().replace(",", "").replace("$", "").replace("€", "") or "0")))
                     except ValueError:
                         self._error("Invalid Value", "Please enter a valid number.", parent=ed)
                         return
-                    cur = "EUR" if "EUR" in c_dd.get() else "USD"
-                    new_kind = "asset" if "Asset" in k_dd.get() else "liab"
-                    note = nt_ent.get().strip()
+                    cur = "EUR" if "EUR" in c_var.get() else "USD"
+                    new_kind = "asset" if "Asset" in k_var.get() else "liab"
+                    note = nt_var.get().strip()
                     now = now_ms()
                     if existing_obj is not None:
                         if new_kind != kind_key:
@@ -2174,7 +2206,28 @@ class ClearBudgetDesktopApp:
             istk_eur = convert_currency(istk_usd, "USD", "EUR", fx)
             istk_v, istk_sub = kpi_labels["ira_stocks"]
             istk_v.config(text=format_money(istk_usd, "$"))
-            istk_sub.config(text=f"EUR: {format_money(istk_eur, '€')}\nApprox. market value · Click [Edit]")
+            istk_sub.config(text=f"EUR: {format_money(istk_eur, '€')}\nApprox. value · [Edit]")
+
+            # 7b. Roth IRA Cash (USD primary + EUR equivalent)
+            roth_rows = acct_bal.get("rothIraCashRows", [])
+            roth_v, roth_sub = kpi_labels["roth_ira"]
+            roth_usd = acct_bal.get("rothIraUsd", acct_bal.get("rothIraTotal", 0.0))
+            roth_eur = acct_bal.get("rothIraEur", convert_currency(roth_usd, "USD", "EUR", fx))
+            roth_v.config(text=format_money(roth_usd, "$"), fg=DANGER if roth_usd < 0 else BORDER)
+            roth_sub.config(
+                text=_dual_card_sub(
+                    roth_rows,
+                    f"EUR: {format_money(roth_eur, '€')} · Click [Edit]",
+                    extra_prefix=f"EUR: {format_money(roth_eur, '€')}",
+                )
+            )
+
+            # 7c. Roth IRA Stocks (Approx. — USD primary + EUR equivalent)
+            rstk_usd = round_money(float(self.data.get("settings", {}).get("rothIraStocksApprox", 0.0)))
+            rstk_eur = convert_currency(rstk_usd, "USD", "EUR", fx)
+            rstk_v, rstk_sub = kpi_labels["roth_ira_stocks"]
+            rstk_v.config(text=format_money(rstk_usd, "$"))
+            rstk_sub.config(text=f"EUR: {format_money(rstk_eur, '€')}\nApprox. value · [Edit]")
 
             # 8. CC Debt (USD primary + EUR equivalent)
             cc_debt_usd = cc_sum["totalDebt"]
@@ -2236,7 +2289,7 @@ class ClearBudgetDesktopApp:
                 ),
                 fg=ACCENT if net_mo >= 0 else WARN,
             )
-            interim_btn.set_text(f"View Interim Expenses ({len(interims)})")
+            interim_btn.set_text(f"Interim ({len(interims)})")
 
             tree.delete(*tree.get_children())
             up_incomes = get_upcoming_fixed_incomes(self.data, horizon_days=35)
@@ -9270,15 +9323,14 @@ class ClearBudgetDesktopApp:
             ("cat_name", "CATEGORY NAME:", 3, 2),
             ("action", "ACTION / TYPE:", 4, 0),
         ]
-        dds: dict[str, RoundedDropdown] = {}
+        dd_vars: dict[str, tk.StringVar] = {}
         for fkey, flbl, r_i, c_i in field_specs:
             tk.Label(grid, text=flbl, bg=SURFACE, fg=FG, font=self._font(-2, bold=True)).grid(
                 row=r_i, column=c_i, sticky="w", padx=(0 if c_i == 0 else 14, 6), pady=5
             )
-            dd = self._dropdown(grid, choices, width=24)
-            dd.set(_choice_for(int(det.get(fkey, -1))))
-            dd.grid(row=r_i, column=c_i + 1, sticky="ew", pady=5)
-            dds[fkey] = dd
+            dv = tk.StringVar(value=_choice_for(int(det.get(fkey, -1))))
+            self._dropdown(grid, dv, choices, width=24).grid(row=r_i, column=c_i + 1, sticky="ew", pady=5)
+            dd_vars[fkey] = dv
 
         has_hdr_var = tk.BooleanVar(value=True)
         tk.Checkbutton(
@@ -9296,7 +9348,7 @@ class ClearBudgetDesktopApp:
         result: dict[str, Any] = {"map": None}
 
         def apply_map() -> None:
-            m = {k: _idx_from_choice(dd.get()) for k, dd in dds.items()}
+            m = {k: _idx_from_choice(dv.get()) for k, dv in dd_vars.items()}
             m["type"] = m.get("action", -1)
             m["start_row"] = 1 if has_hdr_var.get() else 0
             if m["date"] == -1:

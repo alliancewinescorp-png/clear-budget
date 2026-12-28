@@ -531,6 +531,8 @@ def test_desktop_gui_startup_smoke(tmp_path: Path, monkeypatch) -> None:
             "brokerage_stocks",
             "ira",
             "ira_stocks",
+            "roth_ira",
+            "roth_ira_stocks",
         }
         # Test Cash in Hand 3-option editor: 1) Correction, 2) Add, 3) Delete (including $0.00)
         app._apply_cash_in_hand_change("correction", 100.0)
@@ -545,6 +547,10 @@ def test_desktop_gui_startup_smoke(tmp_path: Path, monkeypatch) -> None:
         app._edit_brokerage_stocks()
         assert app.data["settings"]["brokerageStocksApprox"] == 12500.0
         assert app.kpi_labels["brokerage_stocks"][0].cget("text") == "$12,500.00"
+        monkeypatch.setattr(app, "_ask_float", lambda *a, **k: 250000.0)
+        app._edit_roth_ira_stocks()
+        assert app.data["settings"]["rothIraStocksApprox"] == 250000.0
+        assert app.kpi_labels["roth_ira_stocks"][0].cget("text") == "$250,000.00"
         monkeypatch.setattr(app, "_prompt_pick_account", lambda kind, items, parent=None: items[0])
         monkeypatch.setattr(app, "_ask_float", lambda *a, **k: 3400.0)
         app._edit_brokerage_cash()
@@ -1893,10 +1899,12 @@ def test_net_worth_computation() -> None:
     data["settings"]["fxEurToUsd"] = 1.08
     data["settings"]["brokerageStocksApprox"] = 100000.0
     data["settings"]["iraStocksApprox"] = 50000.0
+    data["settings"]["rothIraStocksApprox"] = 50.0
     data["banks"].extend(
         [
             {"id": "b_chk", "accountType": "Checking", "name": "Example Bank", "last4": "1111", "currency": "USD", "anchorBalance": 2000.0, "updatedAt": 1, "deviceId": dev_id},
             {"id": "b_brok", "accountType": "Brokerage", "name": "Example Brokerage", "last4": "2222", "currency": "USD", "anchorBalance": 5000.0, "updatedAt": 1, "deviceId": dev_id},
+            {"id": "b_roth", "accountType": "Roth IRA", "name": "Roth IRA Cash", "last4": "", "currency": "USD", "anchorBalance": 100.0, "updatedAt": 1, "deviceId": dev_id},
         ]
     )
     data["creditCards"].append(
@@ -1910,14 +1918,14 @@ def test_net_worth_computation() -> None:
         {"id": "nw_3", "name": "Small Loan", "value": 1000.0, "currency": "USD", "note": ""},
     ]
     nw = compute_net_worth(data)
-    assert nw["liquidAssetsUsd"] == 7000.0
-    assert nw["investmentAssetsUsd"] == 150000.0
+    assert nw["liquidAssetsUsd"] == 7100.0
+    assert nw["investmentAssetsUsd"] == 150050.0
     assert nw["otherAssetsUsd"] == 26940.0  # 7500 + 18000 * 1.08
-    assert nw["totalAssetsUsd"] == 183940.0
+    assert nw["totalAssetsUsd"] == 184090.0
     assert nw["ccDebtUsd"] == 500.0
     assert nw["otherLiabilitiesUsd"] == 1000.0
     assert nw["totalLiabilitiesUsd"] == 1500.0
-    assert nw["netWorthUsd"] == 182440.0
+    assert nw["netWorthUsd"] == 182590.0
 
 
 def test_period_comparison_yoy_qoq_mom() -> None:

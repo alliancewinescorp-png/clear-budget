@@ -51,6 +51,7 @@ ACCOUNT_TYPES: tuple[str, ...] = (
     "Brokerage Cash",
     "Brokerage Stocks (Approx.)",
     "IRA",
+    "Roth IRA",
     "401K",
 )
 
@@ -778,6 +779,7 @@ def create_empty_data(device_name: str = "Home Desktop") -> dict[str, Any]:
             "lastInvoiceFolder": "",
             "brokerageStocksApprox": 0.0,
             "iraStocksApprox": 0.0,
+            "rothIraStocksApprox": 0.0,
             "regularCategoriesSeeded": True,
             "regularCategoriesSeededV2": True,
             "regularCategoriesSeededV3": True,
@@ -816,6 +818,7 @@ def load_vault(vault_path: Path | None = None) -> dict[str, Any]:
                 raw["settings"].setdefault("lastInvoiceFolder", "")
                 raw["settings"].setdefault("brokerageStocksApprox", 0.0)
                 raw["settings"].setdefault("iraStocksApprox", 0.0)
+                raw["settings"].setdefault("rothIraStocksApprox", 0.0)
                 ensure_regular_expense_categories(raw)
                 if materialize_recurring_expenses(raw) > 0:
                     try:
@@ -2938,6 +2941,7 @@ def compute_account_balances(data: dict[str, Any]) -> dict[str, Any]:
         "brokerageCashRows": [r for r in rows if r["accountType"] in ("Brokerage", "Brokerage Cash")],
         "brokerageStocksRows": [r for r in rows if r["accountType"] == "Brokerage Stocks (Approx.)"],
         "iraCashRows": [r for r in rows if r["accountType"] == "IRA"],
+        "rothIraCashRows": [r for r in rows if r["accountType"] == "Roth IRA"],
         "checkingTotal": chk_tot,
         "checkingUsd": round_money(totals_usd_by_type.get("Checking", 0.0)),
         "checkingEur": round_money(totals_eur_by_type.get("Checking", 0.0)),
@@ -2953,6 +2957,9 @@ def compute_account_balances(data: dict[str, Any]) -> dict[str, Any]:
         "iraTotal": ira_tot,
         "iraUsd": round_money(totals_usd_by_type.get("IRA", 0.0)),
         "iraEur": round_money(totals_eur_by_type.get("IRA", 0.0)),
+        "rothIraTotal": round_money(totals_by_type.get("Roth IRA", 0.0)),
+        "rothIraUsd": round_money(totals_usd_by_type.get("Roth IRA", 0.0)),
+        "rothIraEur": round_money(totals_eur_by_type.get("Roth IRA", 0.0)),
         "k401Total": round_money(totals_by_type.get("401K", 0.0)),
         "totalsByType": totals_by_type,
     }
@@ -2978,6 +2985,7 @@ def compute_net_worth(data: dict[str, Any]) -> dict[str, Any]:
         + float(acct_bal.get("cdUsd", 0.0))
         + float(acct_bal.get("cashInBrokerageUsd", 0.0))
         + float(acct_bal.get("iraUsd", 0.0))
+        + float(acct_bal.get("rothIraUsd", 0.0))
     )
 
     brok_stk_rows = acct_bal.get("brokerageStocksRows") or []
@@ -2987,8 +2995,9 @@ def compute_net_worth(data: dict[str, Any]) -> dict[str, Any]:
         else float(settings.get("brokerageStocksApprox", settings.get("brokerageStocksApproxValue", 0.0)) or 0.0)
     )
     ira_stocks_val = float(settings.get("iraStocksApprox", settings.get("iraStocksApproxValue", 0.0)) or 0.0)
+    roth_ira_stocks_val = float(settings.get("rothIraStocksApprox", 0.0) or 0.0)
     k401_val = float(acct_bal.get("k401Total", 0.0))
-    investments_usd = round_money(brok_stocks_val + ira_stocks_val + k401_val)
+    investments_usd = round_money(brok_stocks_val + ira_stocks_val + roth_ira_stocks_val + k401_val)
 
     other_assets_list = [a for a in (settings.get("otherAssets") or []) if not a.get("deletedAt")]
     other_assets_usd = round_money(
@@ -3674,6 +3683,7 @@ def create_sample_household_data(device_id: str, device_name: str = "Home Deskto
             "lastInvoiceFolder": "",
             "brokerageStocksApprox": 0.0,
             "iraStocksApprox": 0.0,
+            "rothIraStocksApprox": 0.0,
             "regularCategoriesSeeded": True,
             "regularCategoriesSeededV2": True,
             "regularCategoriesSeededV3": True,
