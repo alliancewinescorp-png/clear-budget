@@ -1367,12 +1367,30 @@ def parse_receipt_text(raw_text: str) -> dict[str, Any]:
     }
 
 
+_HEIF_REGISTERED = False
+
+
+def _ensure_heif_registered() -> None:
+    """Registers 100% offline HEIC/HEIF image decoding in Pillow via pillow-heif (if installed)."""
+    global _HEIF_REGISTERED
+    if _HEIF_REGISTERED:
+        return
+    try:
+        import pillow_heif  # type: ignore
+
+        pillow_heif.register_heif_opener()
+    except Exception:
+        pass
+    _HEIF_REGISTERED = True
+
+
 def preprocess_receipt_image(image_path: Path) -> tuple[str, Path]:
     """
-    Enhances receipt image locally using Pillow:
+    Enhances receipt image locally using Pillow (supports JPG, PNG, BMP, WEBP, TIFF, HEIC/HEIF):
     - Returns a compact JPEG data URL for the local vault / sync pack
     - Writes a high-contrast upscaled grayscale PNG temp file for native offline OCR
     """
+    _ensure_heif_registered()
     with Image.open(image_path) as raw_img:
         img = ImageOps.exif_transpose(raw_img).convert("RGB")
 

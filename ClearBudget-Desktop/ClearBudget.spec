@@ -1,11 +1,14 @@
 # -*- mode: python ; coding: utf-8 -*-
+from PyInstaller.utils.hooks import collect_all
+
+_heif_datas, _heif_bins, _heif_hidden = collect_all('pillow_heif')
 
 a = Analysis(
     ['main.py'],
     pathex=[],
-    binaries=[],
-    datas=[],
-    hiddenimports=['cryptography.hazmat.primitives.ciphers.aead', 'http.server', 'socketserver'],
+    binaries=_heif_bins,
+    datas=_heif_datas,
+    hiddenimports=['cryptography.hazmat.primitives.ciphers.aead', 'http.server', 'socketserver', *_heif_hidden],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

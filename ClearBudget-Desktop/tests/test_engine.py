@@ -2001,6 +2001,29 @@ def test_csv_inspect_and_custom_column_map(tmp_path: Path) -> None:
     assert by_m["Dividend Payout"]["currency"] == "USD"
 
 
+def test_heic_receipt_image_preprocessing(tmp_path: Path) -> None:
+    """iPhone HEIC receipt photos decode 100% offline via pillow-heif into JPEG thumbnails + OCR PNGs."""
+    from PIL import Image, ImageDraw
+    import pillow_heif
+    from clearbudget_app.engine import preprocess_receipt_image
+
+    pillow_heif.register_heif_opener()
+    img = Image.new("RGB", (600, 300), color="white")
+    draw = ImageDraw.Draw(img)
+    draw.text((30, 40), "SAMPLE CAFE", fill="black")
+    draw.text((30, 110), "TOTAL  12.50", fill="black")
+    heic_path = tmp_path / "iphone_receipt.heic"
+    img.save(heic_path, format="HEIF")
+
+    thumb_url, ocr_png = preprocess_receipt_image(heic_path)
+    try:
+        assert thumb_url.startswith("data:image/jpeg;base64,")
+        assert ocr_png.exists() and ocr_png.stat().st_size > 100
+    finally:
+        ocr_png.unlink(missing_ok=True)
+
+
+
 
 
 

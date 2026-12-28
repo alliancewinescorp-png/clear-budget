@@ -5075,7 +5075,7 @@ class ClearBudgetDesktopApp:
                 parent=win,
                 initialdir=str(init_dir) if init_dir.exists() else str(Path.home()),
                 title="Scan / Upload Receipt Photo (100% Local Offline OCR)",
-                filetypes=[("Receipt Image Files", "*.jpg *.jpeg *.png *.bmp *.webp *.tif *.tiff"), ("All Files", "*.*")],
+                filetypes=[("Receipt Image Files", "*.jpg *.jpeg *.png *.heic *.heif *.bmp *.webp *.tif *.tiff"), ("All Files", "*.*")],
             )
             if not fpath:
                 return
@@ -6528,7 +6528,7 @@ class ClearBudgetDesktopApp:
                 parent=win,
                 initialdir=str(init_dir) if init_dir.exists() else str(Path.home()),
                 title="Scan / Upload Invoice (100% Local Offline OCR)",
-                filetypes=[("Invoice Image Files", "*.jpg *.jpeg *.png *.bmp *.webp *.tif *.tiff"), ("All Files", "*.*")],
+                filetypes=[("Invoice Image Files", "*.jpg *.jpeg *.png *.heic *.heif *.bmp *.webp *.tif *.tiff"), ("All Files", "*.*")],
             )
             if not fpath:
                 return
