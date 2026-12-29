@@ -1,7 +1,16 @@
 # -*- mode: python ; coding: utf-8 -*-
+import importlib.metadata as _im
+from pathlib import Path as _Path
 from PyInstaller.utils.hooks import collect_all
 
 _heif_datas, _heif_bins, _heif_hidden = collect_all('pillow_heif')
+for _f in (_im.files('pillow-heif') or []):
+    if _f.suffix.lower() in ('.pyd', '.dll'):
+        _src = str(_f.locate())
+        _dst = str(_Path(str(_f)).parent)
+        _heif_bins.append((_src, '.' if _dst in ('', '.') else _dst))
+if '_pillow_heif' not in _heif_hidden:
+    _heif_hidden.append('_pillow_heif')
 
 a = Analysis(
     ['main.py'],

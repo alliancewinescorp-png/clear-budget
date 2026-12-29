@@ -33,6 +33,7 @@ from .engine import (
     FIXED_FREQUENCY_LABEL,
     FIXED_SUBTYPE_OPTIONS,
     apply_category_fixed_payment,
+    _ensure_heif_registered,
     authenticate_user_profile,
     build_subscriptions_ics,
     compute_account_balances,
@@ -5186,6 +5187,7 @@ class ClearBudgetDesktopApp:
             _set_scan_text("Reading receipt text offline on your computer...")
             win.update_idletasks()
             try:
+                _ensure_heif_registered()
                 with Image.open(fpath) as raw_im:
                     thumb = raw_im.copy().convert("RGB")
                     thumb.thumbnail((105, 90), Image.Resampling.LANCZOS)
@@ -6639,6 +6641,7 @@ class ClearBudgetDesktopApp:
             _set_inv_text("Reading invoice text offline on your computer...")
             win.update_idletasks()
             try:
+                _ensure_heif_registered()
                 with Image.open(fpath) as raw_im:
                     thumb = raw_im.copy().convert("RGB")
                     thumb.thumbnail((105, 85), Image.Resampling.LANCZOS)

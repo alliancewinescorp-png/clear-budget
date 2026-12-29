@@ -1382,9 +1382,12 @@ def _ensure_heif_registered() -> None:
         import pillow_heif  # type: ignore
 
         pillow_heif.register_heif_opener()
+        _HEIF_REGISTERED = True
     except Exception:
         pass
-    _HEIF_REGISTERED = True
+
+
+_ensure_heif_registered()
 
 
 def preprocess_receipt_image(image_path: Path) -> tuple[str, Path]:
